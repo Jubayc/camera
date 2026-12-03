@@ -1,0 +1,44 @@
+Écrits par toi ou par Copilot (ton vrai travail) :
+• modules/raw-camera : tout le Kotlin, le C++ et CMakeLists.txt. C'est le cœur du projet.
+• src/app/index.tsx : l'écran de l'app.
+• android/build-release.log : la sortie d'un build lancé par Copilot.
+• AGENTS.md : les instructions pour l'IA, sûrement ajoutées par Copilot. Il est aussi possible que le modèle Expo l'ait créé.
+• La ligne reactNativeArchitectures dans android/gradle.properties, que tu as ajoutée toi-même.
+Créés automatiquement :
+• node_modules et package-lock.json : créés par npm install.
+• android/ : créé par expo prebuild. Une partie est aussi construite pendant le build : build, app/build et local.properties.
+• Les fichiers du modèle Expo, créés au départ par create-expo-app : README.md, LICENSE, app.json, package.json, tsconfig.json, expo-env.d.ts, scripts/reset-project.js, assets, et dans src : components, constants, hooks et global.css.
+Si tu perds node_modules ou les dossiers build, ce n'est pas grave : ils se recréent tout seuls. Par contre, modules/raw-camera et src/app sont à protéger : vérifie qu'ils sont bien sur GitHub.
+
+
+Tu as plus de réglages que le temps et l'ISO. Ils se rangent en deux familles.
+
+**À la prise de vue (physique, réglé dans `RawCameraModule.kt`)**
+
+Ces réglages changent **la lumière que le capteur capte**, donc ce qui est brûlé ici est perdu.
+- **Temps de pose (t)** : plus de lumière, mais plus de risque de flou.
+- **ISO** : amplifie le signal, et le bruit avec.
+- **Ouverture** : elle est **fixe** sur ton téléphone, tu ne peux pas la changer.
+- **Mise au point (AF)** : règle la netteté.
+- **Flash ou lampe** : ajoute de la lumière.
+- **Nombre d'images dans la rafale** : plus d'images donne moins de bruit après la fusion.
+- **Expositions différentes dans la rafale** : par exemple des images courtes pour garder le ciel et des longues pour les ombres. C'est ce qu'on appelle le **HDR**, la vraie solution pour ton nuage brûlé.
+
+**Au développement (logiciel, réglé dans `develop.cpp` et `raw_fusion.cpp`)**
+
+Ces réglages modifient l'image après la prise, sans toucher à la lumière captée.
+- **Fusion des images** : réduit le bruit.
+- **Balance des blancs (les gains)** : rend les blancs vraiment blancs.
+- **Matrice de couleur** : donne des couleurs justes.
+- **Dématriçage (RCD)** : reconstruit les couleurs manquantes de chaque point.
+- **Gain numérique** : éclaircit toute l'image d'un coup.
+- **Courbe de tons** : règle le contraste et éclaircit les ombres sans brûler les zones claires.
+- **Tone mapping local** : éclaircit les zones sombres **sans toucher au ciel**. C'est ce que fait Google.
+- **Saturation** : règle la force des couleurs.
+- **Réduction du bruit**.
+- **Netteté** : rend les contours plus nets.
+- **Gamma** : l'étape obligatoire pour passer au format sRGB.
+- **Qualité JPEG** : actuellement 95.
+
+Pour ton problème (ombres sombres et nuage brûlé), les réglages qui marchent
+ le mieux sont **la courbe de tons**, puis le **tone mapping local** ou le **HDR**.

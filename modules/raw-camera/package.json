@@ -1,0 +1,17 @@
+{
+  "name": "raw-camera",
+  "version": "1.0.0",
+  "description": "Module natif Camera2 pour capture en rafale RAW (DNG) sous Android",
+  "main": "index.ts",
+  "types": "index.ts",
+  "scripts": {},
+  "keywords": [
+    "expo",
+    "camera2",
+    "raw",
+    "dng"
+  ],
+  "author": "",
+  "license": "MIT"
+}
+

@@ -1,0 +1,1816 @@
+package expo.modules.rawcamera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.*
+import android.hardware.camera2.params.BlackLevelPattern
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
+import android.media.ExifInterface
+import android.media.Image
+import android.media.ImageReader
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import expo.modules.kotlin.Promise
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+private const val TAG = "RawCameraModule"
+
+private data class RawCaptureFrame(
+  val image: Image,
+  val result: TotalCaptureResult,
+  val pixels: ByteBuffer,
+  val rowStride: Int,
+  val pixelStride: Int
+)
+
+private data class RawExposureTiming(
+  val previewExposureMs: Double,
+  val exposureFactor: Double,
+  val exposureTimeNs: Long,
+  val sensitivityIso: Int
+)
+
+class RawCameraModule : Module() {
+  private val cameraResourceLock = Any()
+  private val processingExecutor = Executors.newSingleThreadExecutor()
+  private val isProcessing = AtomicBoolean(false)
+  @Volatile private var cameraThread: HandlerThread? = null
+  @Volatile private var cameraHandler: Handler? = null
+  @Volatile private var persistentCameraDevice: CameraDevice? = null
+  @Volatile private var persistentCameraId: String? = null
+  @Volatile private var persistentCaptureSession: CameraCaptureSession? = null
+  @Volatile private var persistentRawReader: ImageReader? = null
+  @Volatile private var persistentJpegReader: ImageReader? = null
+  @Volatile private var previewView: RawCameraPreviewView? = null
+  @Volatile private var previewSurface: Surface? = null
+  @Volatile private var cameraOpening = false
+  @Volatile private var sensorOrientation = 0
+  @Volatile private var selectedLensFacing = CameraCharacteristics.LENS_FACING_BACK
+  @Volatile private var selectedCameraId: String? = null
+  @Volatile private var reopenAfterCameraClose = false
+  @Volatile private var pendingJpegPromise: Promise? = null
+  @Volatile private var pendingJpegTimeout: Runnable? = null
+  @Volatile private var appInBackground = false
+  @Volatile private var screenActive = false
+  @Volatile private var activeCaptureCancel: (() -> Unit)? = null
+  @Volatile private var releaseRequested = false
+  @Volatile private var torchEnabled = false
+  @Volatile private var torchAvailable = false
+
+  private external fun nativeFuseRawFrames(
+    inputBuffers: Array<ByteBuffer>,
+    outputBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int
+  ): Int
+
+  private external fun nativeDevelopRaw(
+    rawBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    cfaPattern: String,
+    blackLevel: Float,
+    whiteLevel: Float,
+    gainR: Float,
+    gainGe: Float,
+    gainGo: Float,
+    gainB: Float,
+    colorMatrix: FloatArray
+  ): ByteArray
+
+  companion object {
+    init {
+      System.loadLibrary("rawfusion")
+    }
+  }
+
+  override fun definition() = ModuleDefinition {
+    Name("RawCamera")
+    Events("onRawProcessingComplete", "onRawProcessingError", "onRawCameraState")
+
+    OnCreate {
+      ensureCameraThread()
+    }
+
+    OnDestroy {
+      releaseRequested = true
+      activeCaptureCancel?.invoke()
+      releaseCameraResources(closeReaders = true, stopThread = true)
+      processingExecutor.shutdown()
+    }
+
+    View(RawCameraPreviewView::class) {
+      Name("RawCameraPreview")
+
+      OnViewDidUpdateProps { view ->
+        previewView = view
+        view.onPreviewSurfaceChanged = { surface ->
+          previewSurface = surface
+          if (surface == null) {
+            releaseCameraResources(closeReaders = false, stopThread = false)
+          } else if (!appInBackground) {
+            initializeCameraPreview()
+          }
+        }
+      }
+
+      OnViewDestroys { view ->
+        if (previewView === view) {
+          previewView = null
+          previewSurface = null
+          screenActive = false
+          view.onPreviewSurfaceChanged = null
+          view.releasePreviewSurface()
+          releaseRequested = true
+          activeCaptureCancel?.invoke()
+          releaseCameraResources(closeReaders = true, stopThread = true)
+        }
+      }
+    }
+
+    OnActivityEntersBackground {
+      appInBackground = true
+      activeCaptureCancel?.invoke()
+      releaseCameraResources(closeReaders = false, stopThread = false)
+    }
+
+    OnActivityEntersForeground {
+      appInBackground = false
+      releaseRequested = false
+      initializeCameraPreview()
+    }
+
+    AsyncFunction("stopRawCamera") {
+      screenActive = false
+      releaseRequested = true
+      activeCaptureCancel?.invoke()
+      releaseCameraResources(closeReaders = true, stopThread = true)
+    }
+
+    AsyncFunction("startRawCamera") {
+      screenActive = true
+      releaseRequested = false
+      initializeCameraPreview()
+    }
+
+    AsyncFunction("setTorch") { enabled: Boolean ->
+      val context = appContext.reactContext
+      val cameraManager = context?.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+      val cameraId = selectedCameraId ?: cameraManager?.let { findCameraId(it, selectedLensFacing) }
+      val characteristics = cameraId?.let { cameraManager?.getCameraCharacteristics(it) }
+      val available = characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+      torchAvailable = available
+
+      if (!available) {
+        torchEnabled = false
+        Log.d("RAW_TIMING", "TORCH enabled=${torchEnabled} available=${available}")
+        return@AsyncFunction false
+      }
+
+      torchEnabled = enabled
+      Log.d("RAW_TIMING", "TORCH enabled=${torchEnabled} available=${available}")
+      initializeCameraPreview()
+      true
+    }
+
+    AsyncFunction("switchCamera") { promise: Promise ->
+      switchCamera(promise)
+    }
+
+    AsyncFunction("captureRawJpeg") { promise: Promise ->
+      captureJpeg(promise)
+    }
+
+    AsyncFunction("captureRawBurst") { burstCountArg: Int?, keepIndividualFilesArg: Boolean?, settingsArg: Map<String, Any?>?, promise: Promise ->
+      val burstCount = burstCountArg ?: 8
+      val keepIndividualFiles = keepIndividualFilesArg ?: false
+      val settings = settingsArg ?: emptyMap()
+      if (burstCount < 1 || burstCount > 30) {
+        promise.reject("INVALID_BURST_COUNT", "Le nombre d'images en rafale doit être compris entre 1 et 30", null)
+        return@AsyncFunction
+      }
+
+      val context = appContext.reactContext
+      if (context == null) {
+        promise.reject("NO_CONTEXT", "React context indisponible", null)
+        return@AsyncFunction
+      }
+
+      val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+      val cameraId = selectedCameraId ?: findCameraId(cameraManager, selectedLensFacing)
+      val characteristics = cameraId?.let { cameraManager.getCameraCharacteristics(it) }
+
+      if (cameraId == null || characteristics == null) {
+        promise.reject("CAMERA_NOT_FOUND", "Aucun capteur disponible pour la capture", null)
+        return@AsyncFunction
+      }
+
+      val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+      if (!capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
+        promise.reject("RAW_NOT_SUPPORTED", "Le capteur sélectionné ne supporte pas la capture RAW", null)
+        return@AsyncFunction
+      }
+
+      val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+      val rawSizes = streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+      if (rawSizes.isNullOrEmpty()) {
+        promise.reject("NO_RAW_SIZE", "Aucune résolution ImageFormat.RAW_SENSOR disponible", null)
+        return@AsyncFunction
+      }
+
+      val largestRawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
+      Log.d(TAG, "RAW_SENSOR sélectionné: ${largestRawSize.width}x${largestRawSize.height}")
+
+      if (isProcessing.get()) {
+        promise.reject("RAW_PROCESSING", "La rafale précédente est encore en cours de traitement", null)
+        return@AsyncFunction
+      }
+
+      executeBurstCapture(
+        context = context,
+        characteristics = characteristics,
+        rawWidth = largestRawSize.width,
+        rawHeight = largestRawSize.height,
+        burstCount = burstCount,
+        keepIndividualFiles = keepIndividualFiles,
+        settings = settings,
+        promise = promise
+      )
+    }
+  }
+
+  private fun findCameraId(cameraManager: CameraManager, lensFacing: Int): String? {
+    for (id in cameraManager.cameraIdList) {
+      val chars = cameraManager.getCameraCharacteristics(id)
+      if (chars.get(CameraCharacteristics.LENS_FACING) == lensFacing) return id
+    }
+    return null
+  }
+
+  private fun isRawSupported(characteristics: CameraCharacteristics): Boolean {
+    val capabilities =
+      characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+    return capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) &&
+      !characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        ?.getOutputSizes(ImageFormat.RAW_SENSOR).isNullOrEmpty()
+  }
+
+  private fun cameraState(
+    ready: Boolean,
+    error: String? = null,
+    rawSupported: Boolean? = null
+  ): Map<String, Any> = buildMap {
+    put("ready", ready)
+    put("facing", if (selectedLensFacing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back")
+    put("rawSupported", rawSupported ?: false)
+    error?.let { put("error", it) }
+  }
+
+  private fun switchCamera(promise: Promise) {
+    try {
+      if (activeCaptureCancel != null || pendingJpegPromise != null) {
+        throw IllegalStateException("Attendez la fin de la capture en cours avant de changer de caméra")
+      }
+      val context = appContext.reactContext ?: throw IllegalStateException("React context indisponible")
+      val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+      val targetFacing = if (selectedLensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+        CameraCharacteristics.LENS_FACING_FRONT
+      } else {
+        CameraCharacteristics.LENS_FACING_BACK
+      }
+      val targetCameraId = findCameraId(manager, targetFacing)
+        ?: throw IllegalStateException(
+          if (targetFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            "Aucune caméra avant n'est disponible"
+          } else {
+            "Aucune caméra arrière n'est disponible"
+          }
+        )
+
+      selectedLensFacing = targetFacing
+      selectedCameraId = targetCameraId
+      val mustWaitForClose = cameraOpening || persistentCameraDevice != null
+      reopenAfterCameraClose = mustWaitForClose
+      releaseCameraResources(closeReaders = true, stopThread = false)
+
+      if (mustWaitForClose) {
+        cameraOpening = true
+      } else {
+        initializeCameraPreview()
+      }
+      promise.resolve(
+        mapOf(
+          "facing" to if (targetFacing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back",
+          "rawSupported" to isRawSupported(manager.getCameraCharacteristics(targetCameraId))
+        )
+      )
+    } catch (e: Exception) {
+      promise.reject("CAMERA_SWITCH_FAILED", e.message, e)
+    }
+  }
+
+  private fun ensureCameraThread(): Handler {
+    synchronized(cameraResourceLock) {
+      val thread = cameraThread ?: HandlerThread("Camera2RawBurstThread").apply { start() }
+        .also { cameraThread = it }
+      return cameraHandler ?: Handler(thread.looper).also { cameraHandler = it }
+    }
+  }
+
+  private fun releaseCameraResources(closeReaders: Boolean, stopThread: Boolean) {
+    synchronized(cameraResourceLock) {
+      cameraOpening = false
+      try { persistentCaptureSession?.stopRepeating() } catch (e: Exception) {
+        Log.w(TAG, "Impossible d'arrêter la session Camera2: ${e.message}", e)
+      }
+      try { persistentCaptureSession?.close() } catch (e: Exception) {
+        Log.w(TAG, "Impossible de fermer la session Camera2: ${e.message}", e)
+      }
+      persistentCaptureSession = null
+
+      try { persistentCameraDevice?.close() } catch (e: Exception) {
+        Log.w(TAG, "Impossible de fermer Camera2: ${e.message}", e)
+      }
+      persistentCameraDevice = null
+      persistentCameraId = null
+
+      sendEvent("onRawCameraState", cameraState(ready = false))
+      pendingJpegPromise?.reject("CAMERA_PAUSED", "La caméra a été mise en pause", null)
+      pendingJpegPromise = null
+      pendingJpegTimeout?.let { cameraHandler?.removeCallbacks(it) }
+      pendingJpegTimeout = null
+
+      if (closeReaders && !isProcessing.get()) {
+        try { persistentRawReader?.close() } catch (e: Exception) {
+          Log.w(TAG, "Impossible de fermer le reader RAW: ${e.message}", e)
+        }
+        persistentRawReader = null
+        try { persistentJpegReader?.close() } catch (e: Exception) {
+          Log.w(TAG, "Impossible de fermer le reader JPEG: ${e.message}", e)
+        }
+        persistentJpegReader = null
+      }
+
+      if (stopThread) {
+        cameraThread?.quitSafely()
+        cameraThread = null
+        cameraHandler = null
+      }
+    }
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun initializeCameraPreview() {
+    val surface = previewSurface ?: return
+    if (!screenActive || appInBackground || cameraOpening || persistentCaptureSession != null) return
+    val context = appContext.reactContext ?: return
+    val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    val cameraId = selectedCameraId ?: findCameraId(cameraManager, selectedLensFacing)
+    val characteristics = cameraId?.let { cameraManager.getCameraCharacteristics(it) }
+    if (cameraId == null || characteristics == null) {
+      val message = "Aucun capteur disponible pour l'aperçu Camera2"
+      Log.e(TAG, message)
+      sendEvent("onRawCameraState", cameraState(ready = false, error = message))
+      return
+    }
+    selectedCameraId = cameraId
+    val rawSupported = isRawSupported(characteristics)
+    torchAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+    if (!torchAvailable && torchEnabled) {
+      torchEnabled = false
+    }
+    sendEvent("onRawCameraState", cameraState(ready = false, rawSupported = rawSupported))
+    val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+    val previewSizes = streamMap?.getOutputSizes(SurfaceTexture::class.java)
+    val previewSizeCandidates = previewSizes
+      ?.filter { it.width.toLong() * it.height.toLong() <= 1280L * 960L }
+      .orEmpty()
+    val previewSize = previewSizeCandidates
+      .filter { kotlin.math.abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }
+      .maxByOrNull { it.width.toLong() * it.height.toLong() }
+      ?: previewSizeCandidates.maxByOrNull { it.width.toLong() * it.height.toLong() }
+      ?: previewSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    val rawSizes = if (rawSupported) streamMap?.getOutputSizes(ImageFormat.RAW_SENSOR) else null
+    val largestRawSize = rawSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+    val jpegSizes = streamMap?.getOutputSizes(ImageFormat.JPEG)
+    val jpegSize = jpegSizes
+      ?.filter { it.width.toLong() * it.height.toLong() <= 1920L * 1080L }
+      ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+      ?: jpegSizes?.minByOrNull { it.width.toLong() * it.height.toLong() }
+    if (jpegSize == null || previewSize == null) {
+      val message = "Aucun flux JPEG ou aperçu Camera2 disponible"
+      Log.e(TAG, message)
+      sendEvent(
+        "onRawCameraState",
+        cameraState(ready = false, error = message, rawSupported = rawSupported)
+      )
+      return
+    }
+    previewView?.configurePreview(
+      previewSize.width,
+      previewSize.height,
+      characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+      selectedLensFacing == CameraCharacteristics.LENS_FACING_FRONT
+    )
+    sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+
+    val handler = ensureCameraThread()
+    val rawReader = if (rawSupported) {
+      persistentRawReader ?: largestRawSize?.let {
+        ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 12)
+      }?.also { persistentRawReader = it }
+    } else {
+      null
+    }
+    val jpegReader = persistentJpegReader ?: ImageReader.newInstance(
+      jpegSize.width,
+      jpegSize.height,
+      ImageFormat.JPEG,
+      2
+    ).also { persistentJpegReader = it }
+    jpegReader.setOnImageAvailableListener({ reader ->
+      val image = try {
+        reader.acquireNextImage()
+      } catch (e: Exception) {
+        Log.e(TAG, "Impossible de récupérer l'image JPEG Camera2", e)
+        pendingJpegPromise?.reject("JPEG_ACQUIRE_FAILED", e.message, e)
+        pendingJpegPromise = null
+        pendingJpegTimeout?.let { handler.removeCallbacks(it) }
+        pendingJpegTimeout = null
+        return@setOnImageAvailableListener
+      } ?: return@setOnImageAvailableListener
+
+      val promise = pendingJpegPromise
+      pendingJpegPromise = null
+      pendingJpegTimeout?.let { handler.removeCallbacks(it) }
+      pendingJpegTimeout = null
+      if (promise == null) {
+        image.close()
+        return@setOnImageAvailableListener
+      }
+      try {
+        val bytes = image.planes.firstOrNull()?.buffer?.let { buffer ->
+          ByteArray(buffer.remaining()).also(buffer::get)
+        } ?: throw IllegalStateException("Le buffer de l'image JPEG est vide")
+        val uri = saveJpegToMediaStore(context, bytes)
+        promise.resolve(mapOf("uri" to uri.toString()))
+      } catch (e: Exception) {
+        Log.e(TAG, "Impossible d'enregistrer la photo JPEG", e)
+        promise.reject("JPEG_SAVE_FAILED", e.message, e)
+      } finally {
+        image.close()
+      }
+    }, handler)
+
+    val configuredSurfaces = buildList {
+      add(surface)
+      add(jpegReader.surface)
+      rawReader?.let { add(it.surface) }
+    }
+
+    cameraOpening = true
+    val openStartedAt = SystemClock.elapsedRealtime()
+    try {
+      cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+        override fun onOpened(camera: CameraDevice) {
+          Log.d("RAW_TIMING", "camera_open_ms=${SystemClock.elapsedRealtime() - openStartedAt}")
+          if (!screenActive || appInBackground || previewSurface !== surface || selectedCameraId != cameraId) {
+            cameraOpening = false
+            camera.close()
+            return
+          }
+          persistentCameraDevice = camera
+          persistentCameraId = cameraId
+          val sessionStartedAt = SystemClock.elapsedRealtime()
+          @Suppress("DEPRECATION")
+          camera.createCaptureSession(configuredSurfaces, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+              Log.d("RAW_TIMING", "session_creation_ms=${SystemClock.elapsedRealtime() - sessionStartedAt}")
+              if (!screenActive || appInBackground || previewSurface !== surface || selectedCameraId != cameraId) {
+                cameraOpening = false
+                session.close()
+                camera.close()
+                return
+              }
+              cameraOpening = false
+              persistentCaptureSession = session
+              try {
+                val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+                val afMode = if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+                  CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                } else {
+                  CaptureRequest.CONTROL_AF_MODE_AUTO
+                }
+                val previewRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                  addTarget(surface)
+                  set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                  set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                  set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+                  set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                  set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+                  set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+                }.build()
+                session.setRepeatingRequest(previewRequest, null, handler)
+                sendEvent("onRawCameraState", cameraState(ready = true, rawSupported = rawSupported))
+                Log.d("RAW_TIMING", "camera_preview_ready_ms=${SystemClock.elapsedRealtime() - openStartedAt}")
+              } catch (e: Exception) {
+                Log.e(TAG, "Impossible de démarrer l'aperçu Camera2", e)
+                sendEvent(
+                  "onRawCameraState",
+                  cameraState(
+                    ready = false,
+                    error = e.message ?: "Aperçu Camera2 indisponible",
+                    rawSupported = rawSupported
+                  )
+                )
+                releaseCameraResources(closeReaders = false, stopThread = false)
+              }
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+              cameraOpening = false
+              session.close()
+              camera.close()
+              Log.e(TAG, "Échec de configuration de la session aperçu/JPEG/RAW")
+              sendEvent(
+                "onRawCameraState",
+                cameraState(
+                  ready = false,
+                  error = "Échec de configuration de la caméra",
+                  rawSupported = rawSupported
+                )
+              )
+            }
+
+            override fun onClosed(session: CameraCaptureSession) {
+              if (persistentCaptureSession === session) persistentCaptureSession = null
+            }
+          }, handler)
+        }
+
+        override fun onDisconnected(camera: CameraDevice) {
+          cameraOpening = false
+          camera.close()
+          if (persistentCameraDevice === camera) persistentCameraDevice = null
+          sendEvent("onRawCameraState", cameraState(ready = false, error = "La caméra a été déconnectée"))
+        }
+
+        override fun onError(camera: CameraDevice, error: Int) {
+          cameraOpening = false
+          camera.close()
+          Log.e(TAG, "Erreur ouverture caméra pour l'aperçu: $error")
+          sendEvent(
+            "onRawCameraState",
+            cameraState(ready = false, error = "Erreur d'ouverture de la caméra ($error)")
+          )
+        }
+
+        override fun onClosed(camera: CameraDevice) {
+          if (reopenAfterCameraClose) {
+            reopenAfterCameraClose = false
+            cameraOpening = false
+            initializeCameraPreview()
+          }
+        }
+      }, handler)
+    } catch (e: Exception) {
+      cameraOpening = false
+      Log.e(TAG, "Impossible d'ouvrir Camera2 pour l'aperçu", e)
+      reopenAfterCameraClose = false
+      sendEvent(
+        "onRawCameraState",
+        cameraState(ready = false, error = e.message ?: "Ouverture Camera2 impossible")
+      )
+    }
+  }
+
+  private fun captureJpeg(promise: Promise) {
+    val context = appContext.reactContext
+    if (context == null) {
+      promise.reject("NO_CONTEXT", "React context indisponible", null)
+      return
+    }
+    val camera = persistentCameraDevice
+    val session = persistentCaptureSession
+    val reader = persistentJpegReader
+    val handler = cameraHandler
+    if (camera == null || session == null || reader == null || handler == null) {
+      promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
+      return
+    }
+    if (pendingJpegPromise != null) {
+      promise.reject("JPEG_CAPTURE_BUSY", "Une photo JPEG est déjà en cours", null)
+      return
+    }
+    pendingJpegPromise = promise
+    val timeout = Runnable {
+      if (pendingJpegPromise === promise) {
+        pendingJpegPromise = null
+        pendingJpegTimeout = null
+        promise.reject("JPEG_CAPTURE_TIMEOUT", "La capture JPEG a dépassé 10 secondes", null)
+      }
+    }
+    pendingJpegTimeout = timeout
+    handler.postDelayed(timeout, 10_000)
+    try {
+      val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+        addTarget(reader.surface)
+        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+        set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+        val displayRotation = (context
+          .getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager)
+          ?.defaultDisplay
+          ?.rotation ?: Surface.ROTATION_0
+        val displayDegrees = when (displayRotation) {
+          Surface.ROTATION_90 -> 90
+          Surface.ROTATION_180 -> 180
+          Surface.ROTATION_270 -> 270
+          else -> 0
+        }
+        val baseOrientation = (sensorOrientation + displayDegrees + 360) % 360
+        val orientation = if (selectedLensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+          (360 - baseOrientation) % 360
+        } else {
+          (baseOrientation) % 360
+        }
+        set(CaptureRequest.JPEG_ORIENTATION, orientation)
+      }.build()
+      session.capture(request, object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureFailed(
+          session: CameraCaptureSession,
+          request: CaptureRequest,
+          failure: CaptureFailure
+        ) {
+          pendingJpegPromise?.reject(
+            "JPEG_CAPTURE_FAILED",
+            "La capture JPEG a échoué (raison ${failure.reason})",
+            null
+          )
+          pendingJpegPromise = null
+          pendingJpegTimeout?.let { handler.removeCallbacks(it) }
+          pendingJpegTimeout = null
+        }
+      }, handler)
+    } catch (e: Exception) {
+      pendingJpegPromise = null
+      handler.removeCallbacks(timeout)
+      pendingJpegTimeout = null
+      promise.reject("JPEG_CAPTURE_FAILED", e.message, e)
+    }
+  }
+
+  private fun saveJpegToMediaStore(context: Context, bytes: ByteArray): Uri {
+    val fileName = "IMG_${System.currentTimeMillis()}.jpg"
+    val legacyDirectory = File(
+      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+      "MonApp"
+    )
+    if (
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+      !legacyDirectory.mkdirs() &&
+      !legacyDirectory.isDirectory
+    ) {
+      throw IllegalStateException("Impossible de créer l'album DCIM/MonApp")
+    }
+    val values = ContentValues().apply {
+      put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+      put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MonApp")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+      } else {
+        put(MediaStore.MediaColumns.DATA, File(legacyDirectory, fileName).absolutePath)
+      }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+      ?: throw IllegalStateException("MediaStore n'a pas créé l'entrée JPEG")
+    try {
+      resolver.openOutputStream(uri)?.use { it.write(bytes) }
+        ?: throw IllegalStateException("Impossible d'ouvrir la destination JPEG")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        if (resolver.update(uri, published, null, null) == 0) {
+          throw IllegalStateException("Impossible de publier la photo JPEG dans l'album")
+        }
+      }
+      return uri
+    } catch (e: Exception) {
+      if (resolver.delete(uri, null, null) == 0) {
+        Log.w(TAG, "Impossible de supprimer la photo JPEG partielle: $uri")
+      }
+      throw e
+    }
+  }
+
+  private fun executeBurstCapture(
+    context: Context,
+    characteristics: CameraCharacteristics,
+    rawWidth: Int,
+    rawHeight: Int,
+    burstCount: Int,
+    keepIndividualFiles: Boolean,
+    settings: Map<String, Any?>,
+    promise: Promise
+  ) {
+    if (activeCaptureCancel != null) {
+      promise.reject("RAW_CAPTURE_BUSY", "Une rafale RAW est deja en cours de capture", null)
+      return
+    }
+
+    releaseRequested = false
+    val handler = ensureCameraThread()
+    val imageMap = ConcurrentHashMap<Long, Image>()
+    val resultMap = ConcurrentHashMap<Long, TotalCaptureResult>()
+    val frames = mutableListOf<RawCaptureFrame>()
+    val framesLock = Any()
+    val finished = AtomicBoolean(false)
+    val captureStartedAt = AtomicLong(0L)
+    var exposureTiming: RawExposureTiming? = null
+
+    fun closePendingImages() {
+      imageMap.values.forEach { image ->
+        try { image.close() } catch (e: Exception) {
+          Log.w(TAG, "Erreur fermeture d'une image RAW en attente: ${e.message}", e)
+        }
+      }
+      imageMap.clear()
+      resultMap.clear()
+    }
+
+    fun finishWithError(code: String, message: String) {
+      if (!finished.compareAndSet(false, true)) return
+      handler.removeCallbacksAndMessages(null)
+      activeCaptureCancel = null
+      closePendingImages()
+      synchronized(framesLock) {
+        frames.forEach { frame ->
+          try { frame.image.close() } catch (e: Exception) {
+            Log.w(TAG, "Erreur fermeture d'une image RAW capturee: ${e.message}", e)
+          }
+        }
+        frames.clear()
+      }
+      promise.reject(code, message, null)
+    }
+
+    activeCaptureCancel = {
+      finishWithError("RAW_CAPTURE_CANCELLED", "La capture RAW a ete annulee car l'ecran a ete quitte")
+    }
+
+    val operationTimeout = Runnable {
+      finishWithError("BURST_TIMEOUT", "La capture de la rafale RAW a depasse le delai maximal (20s)")
+    }
+    handler.postDelayed(operationTimeout, 20_000)
+
+    fun processMatch(image: Image, result: TotalCaptureResult) {
+      if (finished.get()) {
+        image.close()
+        return
+      }
+      val plane = image.planes.firstOrNull()
+      if (plane == null) {
+        image.close()
+        finishWithError("RAW_PLANE_MISSING", "Le buffer RAW de la camera est absent")
+        return
+      }
+      val frame = RawCaptureFrame(
+        image = image,
+        result = result,
+        pixels = plane.buffer.slice().order(ByteOrder.nativeOrder()),
+        rowStride = plane.rowStride,
+        pixelStride = plane.pixelStride
+      )
+      synchronized(framesLock) {
+        frames.add(frame)
+        if (frames.size != burstCount || !finished.compareAndSet(false, true)) return
+        handler.removeCallbacks(operationTimeout)
+        Log.d("RAW_TIMING", "capture_images_ms=${SystemClock.elapsedRealtime() - captureStartedAt.get()}")
+        activeCaptureCancel = null
+        isProcessing.set(true)
+        val capturedFrames = frames.toList()
+        promise.resolve(mapOf("status" to "capture_completed", "count" to burstCount))
+        processingExecutor.execute {
+          try {
+            val resultMap = fuseAndSaveRawBurst(
+              context = context,
+              characteristics = characteristics,
+              frames = capturedFrames,
+              width = rawWidth,
+              height = rawHeight,
+              keepIndividualFiles = keepIndividualFiles,
+              settings = settings,
+              exposureTiming = exposureTiming
+                ?: throw IllegalStateException("Les paramètres d'exposition RAW sont indisponibles")
+            )
+            sendEvent("onRawProcessingComplete", resultMap)
+          } catch (e: Exception) {
+            Log.e(TAG, "Erreur traitement arriere-plan RAW: ${e.message}", e)
+            sendEvent(
+              "onRawProcessingError",
+              mapOf("message" to (e.message ?: "Erreur inconnue de fusion ou d'enregistrement RAW"))
+            )
+          } finally {
+            capturedFrames.forEach { frame ->
+              try { frame.image.close() } catch (e: Exception) {
+                Log.w(TAG, "Erreur fermeture d'une image RAW traitee: ${e.message}", e)
+              }
+            }
+            synchronized(framesLock) { frames.clear() }
+            closePendingImages()
+            isProcessing.set(false)
+            if (releaseRequested) {
+              releaseCameraResources(closeReaders = true, stopThread = true)
+            }
+          }
+        }
+      }
+    }
+
+    val rawReader = persistentRawReader
+    if (rawReader == null) {
+      finishWithError("RAW_CAMERA_NOT_READY", "Le flux RAW Camera2 n'est pas configuré")
+      return
+    }
+    rawReader.setOnImageAvailableListener({ reader ->
+      if (finished.get()) return@setOnImageAvailableListener
+      val image = try {
+        reader.acquireNextImage()
+      } catch (e: Exception) {
+        finishWithError("RAW_IMAGE_ACQUIRE_FAILED", "Impossible de recuperer une image RAW: ${e.message}")
+        return@setOnImageAvailableListener
+      } ?: return@setOnImageAvailableListener
+      val timestamp = image.timestamp
+      val matchingResult = resultMap.remove(timestamp)
+      if (matchingResult != null) processMatch(image, matchingResult) else imageMap[timestamp] = image
+    }, handler)
+
+    val camera = persistentCameraDevice
+    val session = persistentCaptureSession
+    val previewSurface = previewSurface
+    if (camera == null || session == null || previewSurface == null) {
+      finishWithError("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt")
+      return
+    }
+
+    fun startSessionCapture() {
+      if (finished.get()) return
+      val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+      val afMode = when {
+        afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
+          CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) -> CaptureRequest.CONTROL_AF_MODE_AUTO
+        else -> CaptureRequest.CONTROL_AF_MODE_OFF
+      }
+      val previewBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        addTarget(previewSurface)
+        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+        set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+      }
+      val captureStarted = AtomicBoolean(false)
+      val convergenceStartedAt = SystemClock.elapsedRealtime()
+      var convergenceTimeout: Runnable? = null
+      var convergedPreviewResult: TotalCaptureResult? = null
+
+      fun startBurstCapture(previewResult: TotalCaptureResult) {
+        if (!captureStarted.compareAndSet(false, true) || finished.get()) return
+        convergenceTimeout?.let { handler.removeCallbacks(it) }
+        Log.d("RAW_TIMING", "af_ae_wait_ms=${SystemClock.elapsedRealtime() - convergenceStartedAt}")
+        try {
+          val previewExposureNs = previewResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            ?: throw IllegalStateException("Le résultat aperçu ne contient pas SENSOR_EXPOSURE_TIME")
+          val sensitivityIso = previewResult.get(CaptureResult.SENSOR_SENSITIVITY)
+            ?: throw IllegalStateException("Le résultat aperçu ne contient pas SENSOR_SENSITIVITY")
+          require(previewExposureNs > 0L) { "SENSOR_EXPOSURE_TIME doit être positif" }
+          val exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?: throw IllegalStateException("SENSOR_INFO_EXPOSURE_TIME_RANGE est indisponible")
+          val previewExposureMs = previewExposureNs / 1_000_000.0
+          val exposureFactor = maxOf(1.0, minOf(1.5, 33.0 / previewExposureMs))
+          val exposureTimeNs = (previewExposureNs * exposureFactor)
+            .toLong()
+            .coerceIn(exposureRange.lower, exposureRange.upper)
+          exposureTiming = RawExposureTiming(
+            previewExposureMs = previewExposureMs,
+            exposureFactor = exposureFactor,
+            exposureTimeNs = exposureTimeNs,
+            sensitivityIso = sensitivityIso
+          )
+          val requests = ArrayList<CaptureRequest>(burstCount)
+          repeat(burstCount) {
+            requests.add(camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+              addTarget(rawReader.surface)
+              set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+              set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+              set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+              set(CaptureRequest.SENSOR_SENSITIVITY, sensitivityIso)
+              set(CaptureRequest.SENSOR_FRAME_DURATION, exposureTimeNs)
+              set(CaptureRequest.CONTROL_AWB_LOCK, true)
+              set(CaptureRequest.CONTROL_AF_MODE, afMode)
+              set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+              set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            }.build())
+          }
+          captureStartedAt.set(SystemClock.elapsedRealtime())
+          session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+              session: CameraCaptureSession,
+              request: CaptureRequest,
+              result: TotalCaptureResult
+            ) {
+              if (finished.get()) return
+              val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
+              if (timestamp == null) {
+                finishWithError("MISSING_SENSOR_TIMESTAMP", "Le resultat de capture ne contient pas SENSOR_TIMESTAMP")
+                return
+              }
+              val matchingImage = imageMap.remove(timestamp)
+              if (matchingImage != null) processMatch(matchingImage, result) else resultMap[timestamp] = result
+            }
+
+            override fun onCaptureFailed(
+              session: CameraCaptureSession,
+              request: CaptureRequest,
+              failure: CaptureFailure
+            ) {
+              finishWithError("RAW_CAPTURE_FAILED", "Echec d'une image de la rafale RAW (raison ${failure.reason})")
+            }
+
+            override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+              finishWithError("RAW_CAPTURE_ABORTED", "La sequence de capture RAW a ete interrompue")
+            }
+          }, handler)
+        } catch (e: Exception) {
+          finishWithError("RAW_CAPTURE_FAILED", "Impossible de lancer la rafale RAW: ${e.message}")
+        }
+      }
+
+      convergenceTimeout = Runnable {
+        val previewResult = convergedPreviewResult
+        if (previewResult != null) {
+          startBurstCapture(previewResult)
+        } else {
+          finishWithError("AE_CONVERGENCE_TIMEOUT", "La mesure AE n'a pas convergé")
+        }
+      }
+      handler.postDelayed(convergenceTimeout!!, 1_000)
+      try {
+        session.setRepeatingRequest(previewBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+          override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+          ) {
+            if (captureStarted.get() || finished.get()) return
+            val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+            val aeReady = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+              aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+              aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+            if (!aeReady) return
+            convergedPreviewResult = result
+            if (afMode == CaptureRequest.CONTROL_AF_MODE_OFF) {
+              startBurstCapture(result)
+              return
+            }
+            previewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            previewBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            try {
+              session.capture(previewBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                  session: CameraCaptureSession,
+                  request: CaptureRequest,
+                  afResult: TotalCaptureResult
+                ) {
+                  val afState = afResult.get(CaptureResult.CONTROL_AF_STATE)
+                  if (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                    startBurstCapture(afResult)
+                  }
+                }
+              }, handler)
+            } catch (e: Exception) {
+              Log.w(TAG, "AF indisponible, capture sans verrouillage: ${e.message}", e)
+              startBurstCapture(result)
+            } finally {
+              previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            }
+          }
+        }, handler)
+      } catch (e: Exception) {
+        convergenceTimeout?.let { handler.removeCallbacks(it) }
+        finishWithError("PREVIEW_REQUEST_FAILED", "Impossible de demarrer la previsualisation Camera2: ${e.message}")
+      }
+    }
+
+    startSessionCapture()
+  }
+
+  private fun fuseAndSaveRawBurst(
+    context: Context,
+    characteristics: CameraCharacteristics,
+    frames: List<RawCaptureFrame>,
+    width: Int,
+    height: Int,
+    keepIndividualFiles: Boolean,
+    settings: Map<String, Any?>,
+    exposureTiming: RawExposureTiming
+  ): Map<String, Any> {
+    require(frames.size >= 2) { "La fusion nécessite au moins deux images RAW" }
+    val firstFrame = frames.first()
+    require(frames.all {
+      it.rowStride == firstFrame.rowStride && it.pixelStride == firstFrame.pixelStride
+    }) { "Les buffers RAW de la rafale ont des dispositions incompatibles" }
+
+    val outputSize = Math.multiplyExact(Math.multiplyExact(width, height), 2)
+    val outputBuffer = ByteBuffer.allocateDirect(outputSize).order(ByteOrder.nativeOrder())
+    val inputBuffers = Array(frames.size) { frames[it].pixels.duplicate() }
+    val startedAt = SystemClock.elapsedRealtime()
+    val referenceIndex = nativeFuseRawFrames(
+      inputBuffers,
+      outputBuffer,
+      width,
+      height,
+      firstFrame.rowStride,
+      firstFrame.pixelStride
+    )
+    val fusionTimeMs = SystemClock.elapsedRealtime() - startedAt
+    Log.d("RAW_TIMING", "fusion_cpp_ms=$fusionTimeMs")
+    require(referenceIndex in frames.indices) {
+      "Le moteur de fusion natif a échoué (code $referenceIndex)"
+    }
+
+    val reference = frames[referenceIndex]
+    val timestamp = System.currentTimeMillis()
+    val fusedFileName = "RAW_${timestamp}_fused.dng"
+    val resolver = context.contentResolver
+    val insertedUris = mutableListOf<Uri>()
+    val legacyDirectory = File(
+      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+      "MonApp/RAW"
+    )
+
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !legacyDirectory.mkdirs() && !legacyDirectory.isDirectory) {
+      throw IllegalStateException("Impossible de créer le dossier DCIM/MonApp/RAW")
+    }
+
+    val dngWriteStartedAt = SystemClock.elapsedRealtime()
+    try {
+      writeDngToMediaStore(context, legacyDirectory, fusedFileName, insertedUris) { output ->
+        DngCreator(characteristics, reference.result).use { creator ->
+          creator.setOrientation(sensorExifOrientation(characteristics))
+          outputBuffer.position(0)
+          creator.writeByteBuffer(output, Size(width, height), outputBuffer, 0L)
+        }
+      }
+
+      if (keepIndividualFiles) {
+        frames.forEachIndexed { index, frame ->
+          val individualName = "RAW_${timestamp}_${index + 1}.dng"
+          writeDngToMediaStore(context, legacyDirectory, individualName, insertedUris) { output ->
+            DngCreator(characteristics, frame.result).use { creator ->
+              creator.setOrientation(sensorExifOrientation(characteristics))
+              creator.writeImage(output, frame.image)
+            }
+          }
+        }
+      }
+
+      publishRawFiles(context, insertedUris)
+    } catch (e: Exception) {
+      Log.d("RAW_TIMING", "dng_write_ms=${SystemClock.elapsedRealtime() - dngWriteStartedAt}")
+      insertedUris.forEach { uri ->
+        if (resolver.delete(uri, null, null) == 0) {
+          Log.w(TAG, "Impossible de supprimer l'entrée MediaStore partielle: $uri")
+        }
+      }
+      throw e
+    }
+    Log.d("RAW_TIMING", "dng_write_ms=${SystemClock.elapsedRealtime() - dngWriteStartedAt}")
+
+    val cfaPattern = when (
+      characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+        ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+    ) {
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> "RGGB"
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> "BGGR"
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> "GRBG"
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> "GBRG"
+      else -> "RGGB"
+    }
+    val colorCalibration = resolveColorCalibration(reference.result)
+    val gains = colorCalibration.gains
+    val colorMatrix = colorCalibration.matrix
+    val rawMinMax = computeRawMinMax(outputBuffer, width, height)
+    Log.d(
+      "RAW_TIMING",
+      "t_ms=${exposureTiming.previewExposureMs} a=${exposureTiming.exposureFactor} " +
+        "a_times_t_ms=${exposureTiming.exposureTimeNs / 1_000_000.0} " +
+        "iso=${exposureTiming.sensitivityIso} raw_buffer_max=${rawMinMax.second}"
+    )
+    val sensorBlackPattern = readBlackLevelPattern(characteristics)
+    val sensorInfoWhiteLevel = readSensorInfoWhiteLevel(characteristics)
+    val sensorDynamicBlackLevel = readDynamicBlackLevel(reference.result)
+    val sensorDynamicWhiteLevel = readDynamicWhiteLevel(reference.result)
+    val effectiveBlackLevel = resolveEffectiveBlackLevel(
+      rawMinMax = rawMinMax,
+      blackPatternValues = sensorBlackPattern,
+      dynamicBlackValues = sensorDynamicBlackLevel,
+      cfaPattern = cfaPattern
+    )
+    val effectiveWhiteLevel = resolveEffectiveWhiteLevel(
+      rawMinMax = rawMinMax,
+      sensorInfoWhiteLevel = sensorInfoWhiteLevel,
+      dynamicWhiteLevel = sensorDynamicWhiteLevel
+    )
+    val meanBeforeGain = computeCfaMeanBeforeGain(outputBuffer, width, height, cfaPattern, effectiveBlackLevel, effectiveWhiteLevel)
+    val meanAfterGain = computeCfaMeanAfterGain(outputBuffer, width, height, cfaPattern, gains, effectiveBlackLevel, effectiveWhiteLevel)
+    val cfaRawMean = computeCfaRawMeanBeforeBlackSubtraction(outputBuffer, width, height, cfaPattern)
+    val rawBlackPatternLog = sensorBlackPattern.joinToString(",")
+    val rawDynamicBlackLog = sensorDynamicBlackLevel.joinToString(",")
+    Log.d(
+      "DEVELOP",
+      "source=${colorCalibration.source} " +
+        "gains=[${gains[0]},${gains[1]},${gains[2]},${gains[3]}] " +
+        "matrix=[${colorMatrix.joinToString(",")}] " +
+        "cfa_pattern=${cfaPattern} cfa_channel_rule=${describeCfaPattern(cfaPattern)} " +
+        "mean_rgb_before=${meanBeforeGain.r},${meanBeforeGain.gr},${meanBeforeGain.gb},${meanBeforeGain.b} " +
+        "mean_rgb_after_gain=${meanAfterGain.r},${meanAfterGain.gr},${meanAfterGain.gb},${meanAfterGain.b} " +
+        "SENSOR_BLACK_LEVEL_PATTERN=[${rawBlackPatternLog}] " +
+        "SENSOR_INFO_WHITE_LEVEL=${sensorInfoWhiteLevel} " +
+        "SENSOR_DYNAMIC_BLACK_LEVEL=[${rawDynamicBlackLog}] " +
+        "SENSOR_DYNAMIC_WHITE_LEVEL=${sensorDynamicWhiteLevel} " +
+        "raw_buffer_min=${rawMinMax.first} raw_buffer_max=${rawMinMax.second} " +
+        "effective_black=${effectiveBlackLevel} effective_white=${effectiveWhiteLevel} " +
+        "raw_cfa_mean_before_black_sub=R=${cfaRawMean.r},Gr=${cfaRawMean.gr},Gb=${cfaRawMean.gb},B=${cfaRawMean.b} " +
+        "raw_cfa_mean_after_black_sub=R=${meanBeforeGain.r},Gr=${meanBeforeGain.gr},Gb=${meanBeforeGain.gb},B=${meanBeforeGain.b}"
+    )
+
+    val demosaicStartedAt = SystemClock.elapsedRealtime()
+    var rgbaBytes: ByteArray
+    val demosaicMode = "rcd"
+    try {
+      rgbaBytes = nativeDevelopRaw(
+        rawBuffer = outputBuffer,
+        width = width,
+        height = height,
+        cfaPattern = cfaPattern,
+        blackLevel = effectiveBlackLevel,
+        whiteLevel = effectiveWhiteLevel,
+        gainR = gains[0],
+        gainGe = gains[1],
+        gainGo = gains[2],
+        gainB = gains[3],
+        colorMatrix = colorMatrix
+      ) ?: throw IllegalStateException("nativeDevelopRaw a retourné null pour ${width}x${height}")
+      val demosaicMs = SystemClock.elapsedRealtime() - demosaicStartedAt
+      Log.d("RAW_TIMING", "demosaic_ms=$demosaicMs demosaic_mode=$demosaicMode")
+      val meanAfterDemosaic = rgbaMean(rgbaBytes)
+      Log.d(
+        "DEVELOP",
+        "demosaic_mode=${demosaicMode} mean_rgb_before_demosaic=${meanAfterGain.r},${meanAfterGain.gr},${meanAfterGain.gb},${meanAfterGain.b} " +
+          "mean_rgb_after_demosaic=${meanAfterDemosaic.first},${meanAfterDemosaic.second},${meanAfterDemosaic.third}"
+      )
+    } catch (e: Exception) {
+      Log.e(
+        "DEVELOP",
+        "etape conversion_couleur width=${width} height=${height} cfa=${cfaPattern} source=${colorCalibration.source} gains=[${gains[0]},${gains[1]},${gains[2]},${gains[3]}]",
+        e
+      )
+      throw e
+    }
+
+    val developStartedAt = SystemClock.elapsedRealtime()
+    var bitmap: Bitmap
+    try {
+      bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      val rgbaBuffer = ByteBuffer.wrap(rgbaBytes)
+      bitmap.copyPixelsFromBuffer(rgbaBuffer)
+    } catch (e: Exception) {
+      Log.e("DEVELOP", "etape bitmap_create size=${width}x${height} rgbaBytes=${rgbaBytes.size}", e)
+      throw e
+    }
+
+    var jpegBytes: ByteArray
+    var jpegUri: Uri
+    try {
+      val orientation = sensorExifOrientation(characteristics)
+      jpegBytes = bitmapToJpegWithOrientation(bitmap, orientation)
+    } catch (e: Exception) {
+      Log.e("DEVELOP", "etape jpeg_encode size=${width}x${height}", e)
+      throw e
+    }
+
+    try {
+      jpegUri = saveDevelopedJpegToMediaStore(context, jpegBytes, "IMG_${timestamp}_bilinear.jpg")
+    } catch (e: Exception) {
+      Log.e("DEVELOP", "etape media_store_write file=IMG_${timestamp}_bilinear.jpg", e)
+      throw e
+    }
+
+    try {
+      val fileDescriptor = resolver.openFileDescriptor(jpegUri, "rw")
+        ?: throw IllegalStateException("Impossible d'ouvrir le FileDescriptor EXIF pour ${jpegUri}")
+      try {
+        val exif = ExifInterface(fileDescriptor.fileDescriptor)
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        exif.saveAttributes()
+      } finally {
+        fileDescriptor.close()
+      }
+    } catch (e: Exception) {
+      Log.e("DEVELOP", "etape exif_write uri=${jpegUri}", e)
+      throw e
+    }
+
+    val developMs = SystemClock.elapsedRealtime() - developStartedAt
+    Log.d("RAW_TIMING", "develop_ms=$developMs")
+
+    val rgbMean = rgbaMean(rgbaBytes)
+    Log.d(
+      "DEVELOP",
+      "mean_rgb_final=${rgbMean.first},${rgbMean.second},${rgbMean.third} source=${colorCalibration.source}"
+    )
+
+    return mapOf<String, Any>(
+      "count" to frames.size,
+      "fusionTimeMs" to fusionTimeMs,
+      "individualCount" to if (keepIndividualFiles) frames.size else 0,
+      "individualFilesKept" to keepIndividualFiles,
+      "fusedFileName" to fusedFileName,
+      "directory" to "DCIM/MonApp/RAW",
+      "jpegUri" to jpegUri.toString(),
+      "demosaic" to "rcd"
+    )
+  }
+
+  private data class ColorCalibration(
+    val source: String,
+    val gains: FloatArray,
+    val matrix: FloatArray
+  )
+
+  private fun resolveColorCalibration(result: TotalCaptureResult): ColorCalibration {
+    val colorGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS) as? RggbChannelVector
+    val colorTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) as? ColorSpaceTransform
+    if (colorGains != null && colorTransform != null) {
+      val gains = floatArrayOf(
+        colorGains.red,
+        colorGains.greenEven,
+        colorGains.greenOdd,
+        colorGains.blue
+      )
+      val matrix = FloatArray(9)
+      for (row in 0..2) {
+        for (col in 0..2) {
+          matrix[row * 3 + col] = colorTransform.getElement(col, row).toFloat()
+        }
+      }
+      return ColorCalibration("color_correction", gains, matrix)
+    }
+
+    val neutralPoint = (result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT) as? FloatArray)
+      ?: floatArrayOf(1.0f, 1.0f, 1.0f)
+    val neutralR = if (neutralPoint.isNotEmpty()) neutralPoint[0] else 1.0f
+    val neutralB = if (neutralPoint.size > 2) neutralPoint[2] else 1.0f
+    val gains = floatArrayOf(
+      1.0f / neutralR.coerceAtLeast(1.0e-3f),
+      1.0f,
+      1.0f,
+      1.0f / neutralB.coerceAtLeast(1.0e-3f)
+    )
+    val matrix = floatArrayOf(
+      3.1338561f, -1.6168667f, -0.4906146f,
+      -0.9787684f, 1.9161415f, 0.0334540f,
+      0.0719453f, -0.2289914f, 1.4052427f
+    )
+    return ColorCalibration("dng_fallback", gains, matrix)
+  }
+
+  private data class CfaValues(
+    val r: Double,
+    val gr: Double,
+    val gb: Double,
+    val b: Double
+  )
+
+  private fun computeRawMinMax(rawBuffer: ByteBuffer, width: Int, height: Int): Pair<Int, Int> {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var minValue = Int.MAX_VALUE
+    var maxValue = Int.MIN_VALUE
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        minValue = minOf(minValue, value)
+        maxValue = maxOf(maxValue, value)
+      }
+    }
+    return minValue to maxValue
+  }
+
+  private fun readBlackLevelPattern(characteristics: CameraCharacteristics): FloatArray {
+    val pattern = characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+    val blackLevelPattern = pattern as? BlackLevelPattern
+    if (blackLevelPattern != null) {
+      val values = IntArray(4)
+      blackLevelPattern.copyTo(values, 0)
+      return values.map { it.toFloat() }.toFloatArray()
+    }
+    return floatArrayOf(0f, 0f, 0f, 0f)
+  }
+
+  private fun readDynamicBlackLevel(result: TotalCaptureResult): FloatArray {
+    val dynamicValue = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+    return when (dynamicValue) {
+      is FloatArray -> {
+        val values = FloatArray(4)
+        for (index in 0 until minOf(4, dynamicValue.size)) {
+          values[index] = dynamicValue[index]
+        }
+        values
+      }
+      is IntArray -> {
+        val values = FloatArray(4)
+        for (index in 0 until minOf(4, dynamicValue.size)) {
+          values[index] = dynamicValue[index].toFloat()
+        }
+        values
+      }
+      is DoubleArray -> {
+        val values = FloatArray(4)
+        for (index in 0 until minOf(4, dynamicValue.size)) {
+          values[index] = dynamicValue[index].toFloat()
+        }
+        values
+      }
+      is RggbChannelVector -> floatArrayOf(
+        dynamicValue.red,
+        dynamicValue.greenEven,
+        dynamicValue.greenOdd,
+        dynamicValue.blue
+      )
+      is Number -> floatArrayOf(
+        dynamicValue.toFloat(),
+        dynamicValue.toFloat(),
+        dynamicValue.toFloat(),
+        dynamicValue.toFloat()
+      )
+      else -> floatArrayOf(0f, 0f, 0f, 0f)
+    }
+  }
+
+  private fun readSensorInfoWhiteLevel(characteristics: CameraCharacteristics): Float {
+    val value = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 0
+    return value.toFloat()
+  }
+
+  private fun readDynamicWhiteLevel(result: TotalCaptureResult): Float {
+    val value = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+    return when (value) {
+      is Number -> value.toFloat()
+      else -> 0f
+    }
+  }
+
+  private fun resolveEffectiveBlackLevel(
+    rawMinMax: Pair<Int, Int>,
+    blackPatternValues: FloatArray,
+    dynamicBlackValues: FloatArray,
+    cfaPattern: String
+  ): Float {
+    val sourceBlack = if (dynamicBlackValues.any { it > 0f }) dynamicBlackValues else blackPatternValues
+    val blackValue = sourceBlack
+      .filter { it >= 0f }
+      .average()
+      .toFloat()
+      .coerceAtLeast(0f)
+    return if (blackValue > 0f) blackValue else rawMinMax.first.toFloat().coerceAtLeast(0f)
+  }
+
+  private fun resolveEffectiveWhiteLevel(
+    rawMinMax: Pair<Int, Int>,
+    sensorInfoWhiteLevel: Float,
+    dynamicWhiteLevel: Float
+  ): Float {
+    val infoWhite = sensorInfoWhiteLevel.coerceAtLeast(1f)
+    val dynamicWhite = if (dynamicWhiteLevel > 0f) dynamicWhiteLevel else infoWhite
+    return dynamicWhite.coerceAtLeast(1f)
+  }
+
+  private fun computeCfaRawMeanBeforeBlackSubtraction(
+    rawBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    cfaPattern: String
+  ): CfaValues {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var r = 0.0
+    var gr = 0.0
+    var gb = 0.0
+    var b = 0.0
+    var rCount = 0
+    var grCount = 0
+    var gbCount = 0
+    var bCount = 0
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        when {
+          isCfaRed(x, y, cfaPattern) -> {
+            r += value.toDouble(); rCount++
+          }
+          isCfaBlue(x, y, cfaPattern) -> {
+            b += value.toDouble(); bCount++
+          }
+          isCfaGreen(x, y, cfaPattern) -> {
+            if (x % 2 == 0) {
+              gr += value.toDouble(); grCount++
+            } else {
+              gb += value.toDouble(); gbCount++
+            }
+          }
+        }
+      }
+    }
+    return CfaValues(
+      r = r / rCount.coerceAtLeast(1),
+      gr = gr / grCount.coerceAtLeast(1),
+      gb = gb / gbCount.coerceAtLeast(1),
+      b = b / bCount.coerceAtLeast(1)
+    )
+  }
+
+  private fun computeCfaMeanBeforeGain(
+    rawBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    cfaPattern: String,
+    blackLevel: Float,
+    whiteLevel: Float
+  ): CfaValues {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var r = 0.0
+    var gr = 0.0
+    var gb = 0.0
+    var b = 0.0
+    var rCount = 0
+    var grCount = 0
+    var gbCount = 0
+    var bCount = 0
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        val normalized = ((value - blackLevel) / (whiteLevel - blackLevel).coerceAtLeast(1.0f)).coerceIn(0.0f, 1.0f)
+        when {
+          isCfaRed(x, y, cfaPattern) -> {
+            r += normalized.toDouble(); rCount++
+          }
+          isCfaBlue(x, y, cfaPattern) -> {
+            b += normalized.toDouble(); bCount++
+          }
+          isCfaGreen(x, y, cfaPattern) -> {
+            if (x % 2 == 0) {
+              gr += normalized.toDouble(); grCount++
+            } else {
+              gb += normalized.toDouble(); gbCount++
+            }
+          }
+        }
+      }
+    }
+    return CfaValues(
+      r = r / rCount.coerceAtLeast(1),
+      gr = gr / grCount.coerceAtLeast(1),
+      gb = gb / gbCount.coerceAtLeast(1),
+      b = b / bCount.coerceAtLeast(1)
+    )
+  }
+
+  private fun computeCfaMeanAfterGain(
+    rawBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    cfaPattern: String,
+    gains: FloatArray,
+    blackLevel: Float,
+    whiteLevel: Float
+  ): CfaValues {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var r = 0.0
+    var gr = 0.0
+    var gb = 0.0
+    var b = 0.0
+    var rCount = 0
+    var grCount = 0
+    var gbCount = 0
+    var bCount = 0
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        val normalized = ((value - blackLevel) / (whiteLevel - blackLevel).coerceAtLeast(1.0f)).coerceIn(0.0f, 1.0f)
+        val gainR = gains[0]
+        val gainGe = gains[1]
+        val gainGo = gains[2]
+        val gainB = gains[3]
+        val greenGain = if (((x + y) % 2) == 0) gainGe else gainGo
+        val channelValue = when {
+          isCfaRed(x, y, cfaPattern) -> (normalized * gainR).coerceIn(0.0f, 1.0f)
+          isCfaBlue(x, y, cfaPattern) -> (normalized * gainB).coerceIn(0.0f, 1.0f)
+          isCfaGreen(x, y, cfaPattern) -> (normalized * greenGain).coerceIn(0.0f, 1.0f)
+          else -> 0.0f
+        }
+        when {
+          isCfaRed(x, y, cfaPattern) -> {
+            r += channelValue.toDouble(); rCount++
+          }
+          isCfaBlue(x, y, cfaPattern) -> {
+            b += channelValue.toDouble(); bCount++
+          }
+          isCfaGreen(x, y, cfaPattern) -> {
+            if (x % 2 == 0) {
+              gr += channelValue.toDouble(); grCount++
+            } else {
+              gb += channelValue.toDouble(); gbCount++
+            }
+          }
+        }
+      }
+    }
+    return CfaValues(
+      r = r / rCount.coerceAtLeast(1),
+      gr = gr / grCount.coerceAtLeast(1),
+      gb = gb / gbCount.coerceAtLeast(1),
+      b = b / bCount.coerceAtLeast(1)
+    )
+  }
+
+  private fun computeBlackLevel(rawBuffer: ByteBuffer, width: Int, height: Int): Float {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var black = Float.MAX_VALUE
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        black = minOf(black, value.toFloat())
+      }
+    }
+    return black * 0.25f
+  }
+
+  private fun computeWhiteLevel(rawBuffer: ByteBuffer, width: Int, height: Int): Float {
+    val raw = rawBuffer.duplicate().order(ByteOrder.nativeOrder())
+    raw.position(0)
+    var white = 0f
+    for (y in 0 until height) {
+      for (x in 0 until width) {
+        val value = raw.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+        white = maxOf(white, value.toFloat())
+      }
+    }
+    return white
+  }
+
+  private fun isCfaRed(x: Int, y: Int, cfaPattern: String): Boolean {
+    return when (cfaPattern) {
+      "RGGB" -> (x % 2 == 0) && (y % 2 == 0)
+      "BGGR" -> (x % 2 == 1) && (y % 2 == 1)
+      "GRBG" -> (x % 2 == 1) && (y % 2 == 0)
+      "GBRG" -> (x % 2 == 0) && (y % 2 == 1)
+      else -> (x % 2 == 0) && (y % 2 == 0)
+    }
+  }
+
+  private fun isCfaBlue(x: Int, y: Int, cfaPattern: String): Boolean {
+    return when (cfaPattern) {
+      "RGGB" -> (x % 2 == 1) && (y % 2 == 1)
+      "BGGR" -> (x % 2 == 0) && (y % 2 == 0)
+      "GRBG" -> (x % 2 == 0) && (y % 2 == 1)
+      "GBRG" -> (x % 2 == 1) && (y % 2 == 0)
+      else -> (x % 2 == 1) && (y % 2 == 1)
+    }
+  }
+
+  private fun isCfaGreen(x: Int, y: Int, cfaPattern: String): Boolean {
+    return !isCfaRed(x, y, cfaPattern) && !isCfaBlue(x, y, cfaPattern)
+  }
+
+  private fun describeCfaPattern(cfaPattern: String): String {
+    return when (cfaPattern) {
+      "RGGB" -> "RGGB: R(x even,y even), G(x odd,y even|x even,y odd), B(x odd,y odd)"
+      "BGGR" -> "BGGR: B(x even,y even), G(x odd,y even|x even,y odd), R(x odd,y odd)"
+      "GRBG" -> "GRBG: G(x even,y even), R(x odd,y even), B(x even,y odd), G(x odd,y odd)"
+      "GBRG" -> "GBRG: G(x even,y even), B(x odd,y even), R(x even,y odd), G(x odd,y odd)"
+      else -> cfaPattern
+    }
+  }
+
+  private fun cfaChannelIndex(x: Int, y: Int, cfaPattern: String): Int {
+    return when {
+      isCfaRed(x, y, cfaPattern) -> 0
+      isCfaBlue(x, y, cfaPattern) -> 2
+      else -> 1
+    }
+  }
+
+  private fun sampleRawAt(rawBuffer: ByteBuffer, width: Int, height: Int, x: Int, y: Int): Int {
+    if (x < 0 || x >= width || y < 0 || y >= height) return 0
+    return rawBuffer.getShort((y * width + x) * 2L.toInt()).toInt() and 0xFFFF
+  }
+
+  private fun sensorExifOrientation(characteristics: CameraCharacteristics): Int {
+    return when (characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) {
+      0 -> ExifInterface.ORIENTATION_NORMAL
+      90 -> ExifInterface.ORIENTATION_ROTATE_90
+      180 -> ExifInterface.ORIENTATION_ROTATE_180
+      270 -> ExifInterface.ORIENTATION_ROTATE_270
+      else -> throw IllegalArgumentException("Orientation capteur invalide")
+    }
+  }
+
+  private fun rgbaMean(rgbaBytes: ByteArray): Triple<Double, Double, Double> {
+    if (rgbaBytes.isEmpty()) return Triple(0.0, 0.0, 0.0)
+    var r = 0.0
+    var g = 0.0
+    var b = 0.0
+    var count = 0
+    var index = 0
+    while (index < rgbaBytes.size) {
+      r += (rgbaBytes[index].toInt() and 0xFF).toDouble()
+      g += (rgbaBytes[index + 1].toInt() and 0xFF).toDouble()
+      b += (rgbaBytes[index + 2].toInt() and 0xFF).toDouble()
+      index += 4
+      count += 1
+    }
+    val pixelCount = count.coerceAtLeast(1)
+    return Triple(r / pixelCount, g / pixelCount, b / pixelCount)
+  }
+
+  private fun bitmapToJpegWithOrientation(bitmap: Bitmap, orientation: Int): ByteArray {
+    val matrix = android.graphics.Matrix()
+    when (orientation) {
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+      ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.postScale(-1f, 1f)
+        matrix.postRotate(90f)
+      }
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.postScale(-1f, 1f)
+        matrix.postRotate(270f)
+      }
+      else -> Unit
+    }
+
+    val rotated = if (matrix.isIdentity) bitmap else Bitmap.createBitmap(
+      bitmap,
+      0,
+      0,
+      bitmap.width,
+      bitmap.height,
+      matrix,
+      true
+    )
+
+    val output = ByteArrayOutputStream()
+    val bitmapToWrite = if (rotated === bitmap) bitmap else rotated
+    bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, 95, output)
+    if (rotated !== bitmap) rotated.recycle()
+    return output.toByteArray()
+  }
+
+  private fun saveDevelopedJpegToMediaStore(
+    context: Context,
+    jpegBytes: ByteArray,
+    fileName: String
+  ): Uri {
+    val values = ContentValues().apply {
+      put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+      put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MonApp")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+      } else {
+        val legacyDirectory = File(
+          Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+          "MonApp"
+        )
+        if (!legacyDirectory.mkdirs() && !legacyDirectory.isDirectory) {
+          throw IllegalStateException("Impossible de créer l'album DCIM/MonApp")
+        }
+        put(MediaStore.MediaColumns.DATA, File(legacyDirectory, fileName).absolutePath)
+      }
+    }
+
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+      ?: throw IllegalStateException("MediaStore n'a pas créé l'entrée JPEG pour $fileName")
+
+    try {
+      resolver.openOutputStream(uri)?.use { output -> output.write(jpegBytes) }
+        ?: throw IllegalStateException("Impossible d'ouvrir la destination JPEG pour $fileName (uri=${uri})")
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        if (resolver.update(uri, published, null, null) == 0) {
+          throw IllegalStateException("Impossible de publier la photo JPEG dans l'album MonApp: ${uri}")
+        }
+      }
+
+      val fileDescriptor = resolver.openFileDescriptor(uri, "rw")
+        ?: throw IllegalStateException("Impossible d'ouvrir le FileDescriptor rw pour ${uri}")
+      try {
+        val exif = ExifInterface(fileDescriptor.fileDescriptor)
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        exif.saveAttributes()
+      } finally {
+        fileDescriptor.close()
+      }
+
+      return uri
+    } catch (e: Exception) {
+      Log.e("DEVELOP", "etape exif_write uri=${uri}", e)
+      if (resolver.delete(uri, null, null) == 0) {
+        Log.w(TAG, "Impossible de supprimer la photo JPEG partielle: $uri")
+      }
+      throw e
+    }
+  }
+
+  private fun writeDngToMediaStore(
+    context: Context,
+    legacyDirectory: File,
+    fileName: String,
+    insertedUris: MutableList<Uri>,
+    writeDng: (OutputStream) -> Unit
+  ) {
+    val values = ContentValues().apply {
+      put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+      put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MonApp/RAW")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+      } else {
+        put(MediaStore.MediaColumns.DATA, File(legacyDirectory, fileName).absolutePath)
+      }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+      ?: throw IllegalStateException("MediaStore n'a pas créé l'entrée pour $fileName")
+    insertedUris.add(uri)
+
+    val output = resolver.openOutputStream(uri)
+      ?: throw IllegalStateException("Impossible d'ouvrir le DNG de destination $fileName")
+    output.use(writeDng)
+  }
+
+  private fun publishRawFiles(context: Context, uris: List<Uri>) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+
+    val publishedValues = ContentValues().apply {
+      put(MediaStore.MediaColumns.IS_PENDING, 0)
+    }
+    uris.forEach { uri ->
+      if (context.contentResolver.update(uri, publishedValues, null, null) == 0) {
+        throw IllegalStateException("Impossible de publier une image RAW dans la galerie")
+      }
+    }
+  }
+
+}

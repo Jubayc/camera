@@ -8,6 +8,9 @@
       ],
       "@/assets/*": [
         "./assets/*"
+      ],
+      "raw-camera": [
+        "./modules/raw-camera"
       ]
     }
   },
