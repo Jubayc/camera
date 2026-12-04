@@ -1,5 +1,6 @@
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useFocusEffect } from "expo-router";
+import { SymbolView } from "expo-symbols";
 import {
     addRawProcessingListeners,
     captureRawBurst,
@@ -19,13 +20,16 @@ import {
     PermissionsAndroid,
     Platform,
     StyleSheet,
-    Switch,
+    StatusBar,
     Text,
     TouchableOpacity,
     useWindowDimensions,
     View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
+const ACTIVE_COLOR = "#FFD60A";
+const CAPTURE_MODES = ["JPEG", "RAW"] as const;
 const DEFAULT_BURST_COUNT = 8;
 const IS_ANDROID = Platform.OS === "android";
 
@@ -43,6 +47,9 @@ export default function Index() {
     },
   );
   const [cameraFacing, setCameraFacing] = useState<"back" | "front">("back");
+  const [captureMode, setCaptureMode] =
+    useState<(typeof CAPTURE_MODES)[number]>("JPEG");
+  const [previewArea, setPreviewArea] = useState({ width: 0, height: 0 });
   const isTakingPhotoRef = useRef(false);
   const [isTakingPhoto, setIsTakingPhoto] = useState(false);
   const processingCompleteRef = useRef(false);
@@ -186,32 +193,10 @@ export default function Index() {
     }
   }, [mediaPermission, requestMediaPermission]);
 
-  // Calcul dynamique pour garder un ratio 3:4 en portrait et 4:3 en paysage sans déborder de l'écran
-  const topBarHeight = Platform.OS === "ios" ? 90 : 70;
-  const bottomBarHeight = 164;
-  const availableHeight = Math.max(
-    0,
-    windowHeight - topBarHeight - bottomBarHeight,
-  );
-  const isPortrait = windowHeight >= windowWidth;
-
-  let previewWidth = windowWidth;
-  let previewHeight = (previewWidth * 4) / 3;
-
-  if (isPortrait) {
-    previewHeight = Math.min(
-      availableHeight || windowHeight * 0.62,
-      windowHeight * 0.72,
-    );
-    previewWidth = (previewHeight * 3) / 4;
-    if (previewWidth > windowWidth) {
-      previewWidth = windowWidth;
-      previewHeight = (previewWidth * 4) / 3;
-    }
-  } else if (availableHeight > 0) {
-    previewWidth = Math.min(windowWidth, (availableHeight * 4) / 3);
-    previewHeight = (previewWidth * 3) / 4;
-  }
+  const { width: availableWidth, height: availableHeight } = previewArea;
+  const previewRatio = windowHeight >= windowWidth ? 3 / 4 : 4 / 3;
+  const previewWidth = Math.min(availableWidth, availableHeight * previewRatio);
+  const previewHeight = previewWidth / previewRatio;
 
   useEffect(() => {
     console.log("[UI][Boutons] État affichage:", {
@@ -416,46 +401,40 @@ export default function Index() {
     }
   };
 
+  const cameraControlsDisabled =
+    !cameraReady || isCapturingRaw || isTakingPhoto;
+  const rawMode = captureMode === "RAW" && rawSupported;
+  const activeMode = rawMode ? "RAW" : "JPEG";
+  const shutterDisabled =
+    !IS_ANDROID ||
+    cameraControlsDisabled ||
+    (rawMode && processingStatus === "processing");
+  const dngOptionDisabled = isCapturingRaw || processingStatus === "processing";
+
   return (
-    <View style={styles.container}>
-      {/* Barre supérieure avec bouton de basculement de caméra */}
-      <View style={[styles.topBar, { height: topBarHeight }]}>
-        {IS_ANDROID && (
-          <View style={styles.toolbarGroup}>
-            <View style={styles.rawOptions}>
-              <Text style={styles.rawOptionLabel}>
-                Garder les DNG individuels
-              </Text>
-              <Switch
-                value={keepIndividualFiles}
-                onValueChange={setKeepIndividualFiles}
-                disabled={isCapturingRaw || processingStatus === "processing"}
-                accessibilityLabel="Garder les fichiers DNG individuels"
-              />
-            </View>
-          </View>
-        )}
-        {IS_ANDROID && (
+    <SafeAreaView style={styles.container}>
+      <StatusBar hidden />
+      {IS_ANDROID && (
+        <View style={styles.topBar}>
+          <TouchableOpacity
+            style={[styles.toolbarButton, dngOptionDisabled && styles.buttonDisabled]}
+            disabled={dngOptionDisabled}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: keepIndividualFiles, disabled: dngOptionDisabled }}
+            accessibilityLabel="Garder les fichiers DNG individuels"
+            onPress={() => setKeepIndividualFiles((keep) => !keep)}
+          >
+            <SymbolView
+              name={{ android: "file_copy" }}
+              tintColor={keepIndividualFiles ? ACTIVE_COLOR : "#fff"}
+              size={22}
+            />
+          </TouchableOpacity>
           <View style={styles.toolbarButtons}>
             <TouchableOpacity
-              style={styles.torchButton}
-              activeOpacity={0.7}
-              disabled={!cameraReady || isCapturingRaw || isTakingPhoto}
-              accessibilityLabel={
-                torchEnabled ? "Éteindre la lampe" : "Allumer la lampe"
-              }
-              onPress={toggleTorch}
-            >
-              <Text style={styles.torchButtonText}>
-                {torchUnavailable
-                  ? "Lampe : N/A"
-                  : `Lampe : ${torchEnabled ? "ON" : "OFF"}`}
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.flipButton}
-              activeOpacity={0.7}
-              disabled={!cameraReady || isCapturingRaw || isTakingPhoto}
+              style={[styles.toolbarButton, cameraControlsDisabled && styles.buttonDisabled]}
+              disabled={cameraControlsDisabled}
+              accessibilityRole="button"
               accessibilityLabel={
                 cameraFacing === "back"
                   ? "Passer à la caméra avant"
@@ -463,132 +442,125 @@ export default function Index() {
               }
               onPress={toggleFacing}
             >
-              <Text style={styles.flipButtonText}>
-                {cameraFacing === "back" ? "🤳" : "🔄"}
-              </Text>
+              <SymbolView name={{ android: "flip_camera_android" }} tintColor="#fff" size={28} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.toolbarButton, cameraControlsDisabled && styles.buttonDisabled]}
+              disabled={cameraControlsDisabled}
+              accessibilityRole="button"
+              accessibilityLabel={
+                torchUnavailable
+                  ? "Lampe indisponible"
+                  : torchEnabled ? "Éteindre la lampe" : "Allumer la lampe"
+              }
+              onPress={toggleTorch}
+            >
+              <SymbolView
+                name={{ android: torchUnavailable ? "flash_off" : "flash_on" }}
+                tintColor={torchEnabled && !torchUnavailable ? ACTIVE_COLOR : "#fff"}
+                size={28}
+              />
             </TouchableOpacity>
           </View>
-        )}
-      </View>
-
-      {/* Cadre de l'aperçu au format 3:4 */}
-      <View
-        style={[
-          styles.cameraFrame,
-          { width: previewWidth, height: previewHeight },
-        ]}
-      >
-        {IS_ANDROID ? (
-          <RawCameraPreview style={StyleSheet.absoluteFill} />
-        ) : (
-          <View style={[StyleSheet.absoluteFill, styles.unsupportedPreview]}>
-            <Text style={styles.unsupportedPreviewText}>
-              L&apos;aperçu et la capture natifs sont disponibles sur Android.
-            </Text>
-          </View>
-        )}
-        {IS_ANDROID && !cameraReady && !burstError ? (
-          <View pointerEvents="none" style={styles.rawLoadingOverlay}>
-            <ActivityIndicator size="large" color="#00D2FF" />
-            <Text style={styles.rawLoadingTitle}>Ouverture de Camera2…</Text>
-          </View>
-        ) : isCapturingRaw ? (
-          <View pointerEvents="none" style={styles.rawLoadingOverlay}>
-            <ActivityIndicator size="large" color="#00D2FF" />
-            <Text style={styles.rawLoadingTitle}>
-              Rafale RAW Camera2 en cours
-            </Text>
-            <Text style={styles.rawLoadingSub}>
-              Convergence 3A et capture des images...
-            </Text>
-          </View>
-        ) : processingStatus === "processing" ||
-          processingStatus === "saved" ? (
-          <View pointerEvents="none" style={styles.rawLoadingOverlay}>
-            {processingStatus === "processing" && (
-              <ActivityIndicator size="large" color="#00D2FF" />
-            )}
-            <Text style={styles.rawLoadingTitle}>
-              {processingStatus === "processing" ? "Traitement…" : "Enregistré"}
-            </Text>
-          </View>
-        ) : null}
-      </View>
-
-      {burstError && (
-        <View style={styles.errorBanner}>
-          <Text style={styles.errorText}>⚠️ {burstError}</Text>
         </View>
       )}
 
-      {/* Barre inférieure avec boutons de capture */}
-      <View style={[styles.bottomBar, { height: bottomBarHeight }]}>
-        <View style={styles.buttonsRow}>
-          {/* Bouton photo standard JPEG */}
-          <TouchableOpacity
-            style={[
-              styles.captureButtonOuter,
-              (!IS_ANDROID ||
-                !cameraReady ||
-                isCapturingRaw ||
-                isTakingPhoto) &&
-                styles.buttonDisabled,
-            ]}
-            activeOpacity={0.7}
-            disabled={
-              !IS_ANDROID || !cameraReady || isCapturingRaw || isTakingPhoto
-            }
-            onPress={takePicture}
-          >
-            <View style={styles.captureButtonInner} />
-          </TouchableOpacity>
-
-          {/* Bouton rafale RAW Camera2 */}
-          <TouchableOpacity
-            style={[
-              styles.rawButton,
-              (!cameraReady ||
-                !rawSupported ||
-                isCapturingRaw ||
-                processingStatus === "processing") &&
-                styles.buttonDisabled,
-              !rawSupported && styles.rawButtonUnsupported,
-            ]}
-            activeOpacity={0.8}
-            disabled={
-              !cameraReady ||
-              !rawSupported ||
-              isCapturingRaw ||
-              processingStatus === "processing"
-            }
-            onPress={takeRawBurst}
-          >
-            <Text
-              style={[
-                styles.rawButtonIcon,
-                !rawSupported && styles.rawButtonUnsupportedText,
-              ]}
-            >
-              ⚡
-            </Text>
-            <Text
-              style={[
-                styles.rawButtonText,
-                !rawSupported && styles.rawButtonUnsupportedText,
-              ]}
-            >
-              Rafale RAW
-            </Text>
-            <Text
-              style={[
-                styles.rawButtonBadge,
-                !rawSupported && styles.rawButtonUnsupportedText,
-              ]}
-            >
-              ({DEFAULT_BURST_COUNT})
-            </Text>
-          </TouchableOpacity>
+      <View
+        style={styles.previewArea}
+        onLayout={({ nativeEvent: { layout: { width, height } } }) => {
+          setPreviewArea((area) =>
+            area.width === width && area.height === height ? area : { width, height },
+          );
+        }}
+      >
+        <View style={[styles.cameraFrame, { width: previewWidth, height: previewHeight }]}>
+          {IS_ANDROID ? (
+            <RawCameraPreview style={StyleSheet.absoluteFill} />
+          ) : (
+            <View style={[StyleSheet.absoluteFill, styles.unsupportedPreview]}>
+              <Text style={styles.unsupportedPreviewText}>
+                L&apos;aperçu et la capture natifs sont disponibles sur Android.
+              </Text>
+            </View>
+          )}
+          {IS_ANDROID && (
+            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+              <View style={[styles.verticalGridLine, { left: "33.333%" }]} />
+              <View style={[styles.verticalGridLine, { left: "66.667%" }]} />
+              <View style={[styles.horizontalGridLine, { top: "33.333%" }]} />
+              <View style={[styles.horizontalGridLine, { top: "66.667%" }]} />
+            </View>
+          )}
+          {IS_ANDROID && !cameraReady && !burstError ? (
+            <View pointerEvents="none" style={styles.rawLoadingOverlay}>
+              <ActivityIndicator size="large" color="#fff" />
+              <Text style={styles.rawLoadingTitle}>Ouverture de Camera2…</Text>
+            </View>
+          ) : isCapturingRaw ? (
+            <View pointerEvents="none" style={styles.rawLoadingOverlay}>
+              <ActivityIndicator size="large" color="#fff" />
+              <Text style={styles.rawLoadingTitle}>
+                Rafale RAW Camera2 en cours
+              </Text>
+              <Text style={styles.rawLoadingSub}>
+                Convergence 3A et capture des images...
+              </Text>
+            </View>
+          ) : processingStatus === "processing" ||
+            processingStatus === "saved" ? (
+            <View pointerEvents="none" style={styles.rawLoadingOverlay}>
+              {processingStatus === "processing" && (
+                <ActivityIndicator size="large" color="#fff" />
+              )}
+              <Text style={styles.rawLoadingTitle}>
+                {processingStatus === "processing" ? "Traitement…" : "Enregistré"}
+              </Text>
+            </View>
+          ) : null}
         </View>
+      </View>
+
+      <View style={styles.bottomBar}>
+        <TouchableOpacity
+          style={[styles.captureButtonOuter, shutterDisabled && styles.buttonDisabled]}
+          activeOpacity={0.7}
+          disabled={shutterDisabled}
+          accessibilityRole="button"
+          accessibilityLabel={rawMode ? "Prendre une rafale RAW" : "Prendre une photo JPEG"}
+          onPress={rawMode ? takeRawBurst : takePicture}
+        >
+          <View style={styles.captureButtonInner} />
+        </TouchableOpacity>
+        <View style={styles.modeSelector}>
+          {CAPTURE_MODES.map((mode) => {
+            const selected = mode === activeMode;
+            const disabled = mode === "RAW" && !rawSupported;
+            return (
+              <TouchableOpacity
+                key={mode}
+                style={styles.modeButton}
+                disabled={disabled}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: selected, disabled }}
+                accessibilityLabel={disabled ? "RAW indisponible" : mode}
+                onPress={() => setCaptureMode(mode)}
+              >
+                <Text style={[
+                  styles.modeLabel,
+                  selected && styles.activeModeLabel,
+                  disabled && styles.buttonDisabled,
+                ]}>
+                  {mode}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+        {burstError && (
+          <Text style={styles.errorText} accessibilityLiveRegion="polite">
+            {burstError}
+          </Text>
+        )}
         {fusionTimeMs !== null && (
           <Text style={styles.fusionTimeText}>
             Fusion RAW : {fusionTimeMs} ms
@@ -601,97 +573,56 @@ export default function Index() {
           </Text>
         )}
       </View>
-    </View>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#121212",
+    backgroundColor: "#000",
   },
   topBar: {
-    width: "100%",
-    paddingTop: Platform.OS === "ios" ? 44 : 20,
+    paddingTop: 16,
+    paddingBottom: 8,
     paddingHorizontal: 20,
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
   },
-  toolbarGroup: {
-    flexDirection: "column",
-    alignItems: "flex-start",
-    gap: 8,
-  },
-  rawOptions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  rawOptionLabel: {
-    color: "#ffffff",
-    fontSize: 12,
-  },
-  demosaicSelector: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexWrap: "wrap",
-  },
-  demosaicChip: {
-    backgroundColor: "rgba(255,255,255,0.08)",
-    borderRadius: 999,
-    paddingVertical: 5,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.15)",
-  },
-  demosaicChipSelected: {
-    backgroundColor: "rgba(0, 210, 255, 0.2)",
-    borderColor: "#00D2FF",
-  },
-  demosaicChipText: {
-    fontSize: 10,
-    color: "#dfeaf7",
-    fontWeight: "700",
-    textTransform: "uppercase",
-  },
-  demosaicChipTextSelected: {
-    color: "#ffffff",
-  },
   toolbarButtons: {
     flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
+    gap: 12,
   },
-  torchButton: {
-    backgroundColor: "rgba(255, 255, 255, 0.18)",
-    borderRadius: 999,
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.18)",
-  },
-  torchButtonText: {
-    color: "#ffffff",
-    fontSize: 12,
-    fontWeight: "700",
-  },
-  flipButton: {
-    backgroundColor: "rgba(255, 255, 255, 0.18)",
+  toolbarButton: {
     width: 44,
     height: 44,
-    borderRadius: 22,
-    justifyContent: "center",
     alignItems: "center",
+    justifyContent: "center",
   },
-  flipButtonText: {
-    fontSize: 20,
+  previewArea: {
+    flex: 1,
+    marginHorizontal: 8,
+    alignItems: "center",
+    justifyContent: "center",
   },
   cameraFrame: {
     overflow: "hidden",
     backgroundColor: "#000",
-    borderRadius: 8,
+  },
+  verticalGridLine: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    width: StyleSheet.hairlineWidth,
+    backgroundColor: "rgba(255,255,255,0.30)",
+  },
+  horizontalGridLine: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: "rgba(255,255,255,0.30)",
   },
   unsupportedPreview: {
     backgroundColor: "#1b1b1b",
@@ -723,96 +654,64 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textAlign: "center",
   },
-  errorBanner: {
-    backgroundColor: "rgba(255, 69, 58, 0.2)",
-    borderColor: "#FF453A",
-    borderWidth: 1,
-    borderRadius: 8,
-    marginHorizontal: 16,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    maxWidth: "92%",
-  },
   errorText: {
-    color: "#FF453A",
+    color: "#ff6961",
     fontSize: 12,
-    fontWeight: "500",
+    textAlign: "center",
   },
   bottomBar: {
-    width: "100%",
-    justifyContent: "center",
+    minHeight: 178,
     alignItems: "center",
-    gap: 8,
+    paddingTop: 12,
+    paddingHorizontal: 16,
+    paddingBottom: 16,
   },
   fusionTimeText: {
-    color: "#00D2FF",
+    color: "#aaa",
     fontSize: 12,
-  },
-  buttonsRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 24,
+    textAlign: "center",
   },
   captureButtonOuter: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
-    borderWidth: 4,
-    borderColor: "#ffffff",
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    borderWidth: 3,
+    borderColor: "#555",
     justifyContent: "center",
     alignItems: "center",
   },
   captureButtonInner: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    backgroundColor: "#ffffff",
+    width: 66,
+    height: 66,
+    borderRadius: 33,
+    backgroundColor: "#fff",
   },
-  rawButton: {
-    backgroundColor: "#1E293B",
-    borderColor: "#00D2FF",
-    borderWidth: 2,
-    paddingVertical: 12,
-    paddingHorizontal: 18,
-    borderRadius: 24,
+  modeSelector: {
     flexDirection: "row",
+    gap: 12,
+    marginTop: 4,
+  },
+  modeButton: {
+    minWidth: 60,
+    minHeight: 44,
     alignItems: "center",
-    gap: 6,
-    shadowColor: "#00D2FF",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 6,
-    elevation: 4,
+    justifyContent: "center",
   },
-  rawButtonUnsupported: {
-    backgroundColor: "#303030",
-    borderColor: "#666666",
-    shadowOpacity: 0,
-    elevation: 0,
+  modeLabel: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "600",
+    letterSpacing: 1,
   },
-  rawButtonUnsupportedText: {
-    color: "#888888",
-  },
-  rawButtonIcon: {
-    fontSize: 18,
-  },
-  rawButtonText: {
-    color: "#ffffff",
-    fontSize: 14,
-    fontWeight: "bold",
-  },
-  rawButtonBadge: {
-    color: "#00D2FF",
-    fontSize: 12,
-    fontWeight: "bold",
+  activeModeLabel: {
+    color: ACTIVE_COLOR,
   },
   buttonDisabled: {
     opacity: 0.4,
   },
   permissionContainer: {
     flex: 1,
-    backgroundColor: "#121212",
+    backgroundColor: "#000",
     justifyContent: "center",
     alignItems: "center",
     padding: 30,
@@ -832,7 +731,7 @@ const styles = StyleSheet.create({
     marginBottom: 24,
   },
   retryButton: {
-    backgroundColor: "#007AFF",
+    backgroundColor: "#262626",
     paddingVertical: 14,
     paddingHorizontal: 28,
     borderRadius: 10,

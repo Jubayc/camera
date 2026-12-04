@@ -3,17 +3,17 @@
   "version": "1.0.0",
   "main": "expo-router/entry",
   "dependencies": {
-    "@expo/ui": "~57.0.25",
-    "expo": "^57.0.30",
+    "@expo/ui": "~57.0.26",
+    "expo": "^57.0.34",
     "expo-constants": "~57.0.22",
     "expo-device": "~57.0.2",
     "expo-font": "~57.0.4",
     "expo-glass-effect": "~57.0.4",
     "expo-image": "~57.0.5",
     "expo-linking": "~57.0.13",
-    "expo-media-library": "~57.0.5",
+    "expo-media-library": "~57.0.6",
     "expo-router": "~57.0.28",
-    "expo-splash-screen": "~57.0.10",
+    "expo-splash-screen": "~57.0.12",
     "expo-status-bar": "~57.0.1",
     "expo-symbols": "~57.0.3",
     "expo-system-ui": "~57.0.4",
@@ -41,5 +41,11 @@
     "web": "expo start --web",
     "lint": "expo lint"
   },
-  "private": true
+  "private": true,
+  "overrides": {
+    "decode-uri-component": "0.5.1",
+    "@expo/fingerprint": {
+      "minimatch": "11.0.10"
+    }
+  }
 }
