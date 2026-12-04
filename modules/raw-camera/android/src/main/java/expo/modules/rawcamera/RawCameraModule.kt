@@ -134,6 +134,7 @@ class RawCameraModule : Module() {
         view.onPreviewSurfaceChanged = { surface ->
           previewSurface = surface
           if (surface == null) {
+            activeCaptureCancel?.invoke()
             releaseCameraResources(closeReaders = false, stopThread = false)
           } else if (!appInBackground) {
             initializeCameraPreview()
@@ -205,7 +206,10 @@ class RawCameraModule : Module() {
     }
 
     AsyncFunction("captureRawJpeg") { promise: Promise ->
-      captureJpeg(promise)
+      val handler = cameraHandler
+      if (handler == null || !handler.post { captureJpeg(promise) }) {
+        promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
+      }
     }
 
     AsyncFunction("captureRawBurst") { burstCountArg: Int?, keepIndividualFilesArg: Boolean?, settingsArg: Map<String, Any?>?, promise: Promise ->
@@ -248,21 +252,27 @@ class RawCameraModule : Module() {
       val largestRawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
       Log.d(TAG, "RAW_SENSOR sélectionné: ${largestRawSize.width}x${largestRawSize.height}")
 
-      if (isProcessing.get()) {
-        promise.reject("RAW_PROCESSING", "La rafale précédente est encore en cours de traitement", null)
+      val handler = cameraHandler
+      if (handler == null) {
+        promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
         return@AsyncFunction
       }
-
-      executeBurstCapture(
-        context = context,
-        characteristics = characteristics,
-        rawWidth = largestRawSize.width,
-        rawHeight = largestRawSize.height,
-        burstCount = burstCount,
-        keepIndividualFiles = keepIndividualFiles,
-        settings = settings,
-        promise = promise
-      )
+      if (!handler.post {
+          executeBurstCapture(
+            context = context,
+            cameraId = cameraId,
+            characteristics = characteristics,
+            handler = handler,
+            rawWidth = largestRawSize.width,
+            rawHeight = largestRawSize.height,
+            burstCount = burstCount,
+            keepIndividualFiles = keepIndividualFiles,
+            settings = settings,
+            promise = promise
+          )
+        }) {
+        promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
+      }
     }
   }
 
@@ -342,6 +352,35 @@ class RawCameraModule : Module() {
         .also { cameraThread = it }
       return cameraHandler ?: Handler(thread.looper).also { cameraHandler = it }
     }
+  }
+
+  private fun resolveAfMode(characteristics: CameraCharacteristics): Int {
+    val availableModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+    if (availableModes == null || characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) == 0f) {
+      return CaptureRequest.CONTROL_AF_MODE_OFF
+    }
+    return when {
+      CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in availableModes ->
+        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+      CaptureRequest.CONTROL_AF_MODE_AUTO in availableModes -> CaptureRequest.CONTROL_AF_MODE_AUTO
+      CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in availableModes ->
+        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+      CaptureRequest.CONTROL_AF_MODE_MACRO in availableModes -> CaptureRequest.CONTROL_AF_MODE_MACRO
+      else -> CaptureRequest.CONTROL_AF_MODE_OFF
+    }
+  }
+
+  private fun createPreviewBuilder(
+    camera: CameraDevice,
+    surface: Surface,
+    afMode: Int
+  ): CaptureRequest.Builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+    addTarget(surface)
+    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+    set(CaptureRequest.CONTROL_AF_MODE, afMode)
+    set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
   }
 
   private fun releaseCameraResources(closeReaders: Boolean, stopThread: Boolean) {
@@ -522,21 +561,7 @@ class RawCameraModule : Module() {
               cameraOpening = false
               persistentCaptureSession = session
               try {
-                val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
-                val afMode = if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
-                  CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                } else {
-                  CaptureRequest.CONTROL_AF_MODE_AUTO
-                }
-                val previewRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                  addTarget(surface)
-                  set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                  set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                  set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
-                  set(CaptureRequest.CONTROL_AF_MODE, afMode)
-                  set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
-                  set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
-                }.build()
+                val previewRequest = createPreviewBuilder(camera, surface, resolveAfMode(characteristics)).build()
                 session.setRepeatingRequest(previewRequest, null, handler)
                 sendEvent("onRawCameraState", cameraState(ready = true, rawSupported = rawSupported))
                 Log.d("RAW_TIMING", "camera_preview_ready_ms=${SystemClock.elapsedRealtime() - openStartedAt}")
@@ -611,6 +636,22 @@ class RawCameraModule : Module() {
     }
   }
 
+  private fun logCaptureResult(stage: String, result: TotalCaptureResult, afWaitMs: Long? = null) {
+    Log.d(
+      "RAW_CAPTURE",
+      "stage=$stage frame=${result.frameNumber} af_wait_ms=${afWaitMs ?: "non_mesure"} " +
+        "CONTROL_AF_MODE=${result.get(CaptureResult.CONTROL_AF_MODE)} " +
+        "CONTROL_AF_STATE=${result.get(CaptureResult.CONTROL_AF_STATE)} " +
+        "LENS_FOCUS_DISTANCE=${result.get(CaptureResult.LENS_FOCUS_DISTANCE)} " +
+        "LENS_STATE=${result.get(CaptureResult.LENS_STATE)} " +
+        "SENSOR_EXPOSURE_TIME_ns=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} " +
+        "SENSOR_SENSITIVITY=${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
+        "SENSOR_FRAME_DURATION_ns=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} " +
+        "LENS_OPTICAL_STABILIZATION_MODE=${result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)} " +
+        "CONTROL_VIDEO_STABILIZATION_MODE=${result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)}"
+    )
+  }
+
   private fun captureJpeg(promise: Promise) {
     val context = appContext.reactContext
     if (context == null) {
@@ -625,8 +666,8 @@ class RawCameraModule : Module() {
       promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
       return
     }
-    if (pendingJpegPromise != null) {
-      promise.reject("JPEG_CAPTURE_BUSY", "Une photo JPEG est déjà en cours", null)
+    if (pendingJpegPromise != null || activeCaptureCancel != null) {
+      promise.reject("JPEG_CAPTURE_BUSY", "Une capture est déjà en cours", null)
       return
     }
     pendingJpegPromise = promise
@@ -665,6 +706,14 @@ class RawCameraModule : Module() {
         set(CaptureRequest.JPEG_ORIENTATION, orientation)
       }.build()
       session.capture(request, object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+          session: CameraCaptureSession,
+          request: CaptureRequest,
+          result: TotalCaptureResult
+        ) {
+          logCaptureResult("JPEG", result)
+        }
+
         override fun onCaptureFailed(
           session: CameraCaptureSession,
           request: CaptureRequest,
@@ -734,7 +783,9 @@ class RawCameraModule : Module() {
 
   private fun executeBurstCapture(
     context: Context,
+    cameraId: String,
     characteristics: CameraCharacteristics,
+    handler: Handler,
     rawWidth: Int,
     rawHeight: Int,
     burstCount: Int,
@@ -742,13 +793,31 @@ class RawCameraModule : Module() {
     settings: Map<String, Any?>,
     promise: Promise
   ) {
-    if (activeCaptureCancel != null) {
-      promise.reject("RAW_CAPTURE_BUSY", "Une rafale RAW est deja en cours de capture", null)
+    if (activeCaptureCancel != null || pendingJpegPromise != null) {
+      promise.reject("RAW_CAPTURE_BUSY", "Une capture est déjà en cours", null)
+      return
+    }
+    if (isProcessing.get()) {
+      promise.reject("RAW_PROCESSING", "La rafale précédente est encore en cours de traitement", null)
+      return
+    }
+    val camera = persistentCameraDevice
+    val session = persistentCaptureSession
+    val surface = previewSurface
+    if (camera == null || session == null || surface == null || persistentCameraId != cameraId ||
+      !screenActive || appInBackground || releaseRequested
+    ) {
+      promise.reject("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt", null)
+      return
+    }
+    val rawReader = persistentRawReader
+    if (rawReader == null) {
+      promise.reject("RAW_CAMERA_NOT_READY", "Le flux RAW Camera2 n'est pas configuré", null)
       return
     }
 
-    releaseRequested = false
-    val handler = ensureCameraThread()
+    val afMode = resolveAfMode(characteristics)
+    val hasAutofocus = afMode != CaptureRequest.CONTROL_AF_MODE_OFF
     val imageMap = ConcurrentHashMap<Long, Image>()
     val resultMap = ConcurrentHashMap<Long, TotalCaptureResult>()
     val frames = mutableListOf<RawCaptureFrame>()
@@ -756,6 +825,55 @@ class RawCameraModule : Module() {
     val finished = AtomicBoolean(false)
     val captureStartedAt = AtomicLong(0L)
     var exposureTiming: RawExposureTiming? = null
+    var operationTimeout: Runnable? = null
+    var convergenceTimeout: Runnable? = null
+    var afStartedAt: Long? = null
+    var afWaitMs: Long? = null
+    var previewNeedsRestore = false
+    var burstSubmitted = false
+
+    fun finishAfWait(outcome: String) {
+      val startedAt = afStartedAt ?: return
+      if (afWaitMs != null) return
+      afWaitMs = SystemClock.elapsedRealtime() - startedAt
+      Log.d("RAW_CAPTURE", "stage=RAW_AF outcome=$outcome af_wait_ms=$afWaitMs")
+    }
+
+    fun restorePreview(abortBurst: Boolean) {
+      operationTimeout?.let { handler.removeCallbacks(it) }
+      convergenceTimeout?.let { handler.removeCallbacks(it) }
+      if (!previewNeedsRestore || persistentCaptureSession !== session || previewSurface !== surface ||
+        !screenActive || appInBackground || releaseRequested
+      ) return
+
+      if (abortBurst && burstSubmitted) {
+        try {
+          session.abortCaptures()
+        } catch (e: Exception) {
+          Log.w("RAW_CAPTURE", "Échec de l'annulation de la rafale RAW", e)
+        }
+      }
+      try {
+        val builder = createPreviewBuilder(camera, surface, afMode)
+        if (afStartedAt != null) {
+          builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+          session.capture(builder.build(), null, handler)
+          builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        }
+        session.setRepeatingRequest(builder.build(), null, handler)
+      } catch (e: Exception) {
+        Log.w("RAW_CAPTURE", "Échec de la reprise de l'aperçu Camera2", e)
+        synchronized(cameraResourceLock) {
+          if (persistentCaptureSession === session && persistentCameraDevice === camera &&
+            previewSurface === surface && screenActive && !appInBackground && !releaseRequested
+          ) {
+            reopenAfterCameraClose = true
+            releaseCameraResources(closeReaders = false, stopThread = false)
+            cameraOpening = true
+          }
+        }
+      }
+    }
 
     fun closePendingImages() {
       imageMap.values.forEach { image ->
@@ -769,8 +887,7 @@ class RawCameraModule : Module() {
 
     fun finishWithError(code: String, message: String) {
       if (!finished.compareAndSet(false, true)) return
-      handler.removeCallbacksAndMessages(null)
-      activeCaptureCancel = null
+      finishAfWait(code)
       closePendingImages()
       synchronized(framesLock) {
         frames.forEach { frame ->
@@ -780,17 +897,22 @@ class RawCameraModule : Module() {
         }
         frames.clear()
       }
+      restorePreview(abortBurst = true)
+      activeCaptureCancel = null
       promise.reject(code, message, null)
     }
 
     activeCaptureCancel = {
-      finishWithError("RAW_CAPTURE_CANCELLED", "La capture RAW a ete annulee car l'ecran a ete quitte")
+      handler.post {
+        finishWithError("RAW_CAPTURE_CANCELLED", "La capture RAW a été annulée car l'aperçu a été fermé")
+      }
     }
 
-    val operationTimeout = Runnable {
+    val burstDeadline = Runnable {
       finishWithError("BURST_TIMEOUT", "La capture de la rafale RAW a depasse le delai maximal (20s)")
     }
-    handler.postDelayed(operationTimeout, 20_000)
+    operationTimeout = burstDeadline
+    handler.postDelayed(burstDeadline, 20_000)
 
     fun processMatch(image: Image, result: TotalCaptureResult) {
       if (finished.get()) {
@@ -813,10 +935,10 @@ class RawCameraModule : Module() {
       synchronized(framesLock) {
         frames.add(frame)
         if (frames.size != burstCount || !finished.compareAndSet(false, true)) return
-        handler.removeCallbacks(operationTimeout)
         Log.d("RAW_TIMING", "capture_images_ms=${SystemClock.elapsedRealtime() - captureStartedAt.get()}")
-        activeCaptureCancel = null
         isProcessing.set(true)
+        restorePreview(abortBurst = false)
+        activeCaptureCancel = null
         val capturedFrames = frames.toList()
         promise.resolve(mapOf("status" to "capture_completed", "count" to burstCount))
         processingExecutor.execute {
@@ -856,57 +978,20 @@ class RawCameraModule : Module() {
       }
     }
 
-    val rawReader = persistentRawReader
-    if (rawReader == null) {
-      finishWithError("RAW_CAMERA_NOT_READY", "Le flux RAW Camera2 n'est pas configuré")
-      return
-    }
-    rawReader.setOnImageAvailableListener({ reader ->
-      if (finished.get()) return@setOnImageAvailableListener
-      val image = try {
-        reader.acquireNextImage()
-      } catch (e: Exception) {
-        finishWithError("RAW_IMAGE_ACQUIRE_FAILED", "Impossible de recuperer une image RAW: ${e.message}")
-        return@setOnImageAvailableListener
-      } ?: return@setOnImageAvailableListener
-      val timestamp = image.timestamp
-      val matchingResult = resultMap.remove(timestamp)
-      if (matchingResult != null) processMatch(image, matchingResult) else imageMap[timestamp] = image
-    }, handler)
-
-    val camera = persistentCameraDevice
-    val session = persistentCaptureSession
-    val previewSurface = previewSurface
-    if (camera == null || session == null || previewSurface == null) {
-      finishWithError("CAMERA_NOT_READY", "L'aperçu Camera2 n'est pas encore prêt")
-      return
-    }
-
     fun startSessionCapture() {
       if (finished.get()) return
-      val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
-      val afMode = when {
-        afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
-          CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) -> CaptureRequest.CONTROL_AF_MODE_AUTO
-        else -> CaptureRequest.CONTROL_AF_MODE_OFF
-      }
-      val previewBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-        addTarget(previewSurface)
-        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
-        set(CaptureRequest.CONTROL_AF_MODE, afMode)
+      val previewBuilder = createPreviewBuilder(camera, surface, afMode).apply {
         set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-        set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+        if (hasAutofocus) set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
       }
-      val captureStarted = AtomicBoolean(false)
+      var captureStarted = false
       val convergenceStartedAt = SystemClock.elapsedRealtime()
-      var convergenceTimeout: Runnable? = null
-      var convergedPreviewResult: TotalCaptureResult? = null
+      var afStartRequest: CaptureRequest? = null
+      var afStartFrameNumber: Long? = null
 
       fun startBurstCapture(previewResult: TotalCaptureResult) {
-        if (!captureStarted.compareAndSet(false, true) || finished.get()) return
+        if (captureStarted || finished.get()) return
+        captureStarted = true
         convergenceTimeout?.let { handler.removeCallbacks(it) }
         Log.d("RAW_TIMING", "af_ae_wait_ms=${SystemClock.elapsedRealtime() - convergenceStartedAt}")
         try {
@@ -932,6 +1017,7 @@ class RawCameraModule : Module() {
           repeat(burstCount) {
             requests.add(camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
               addTarget(rawReader.surface)
+              set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
               set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
               set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
               set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
@@ -939,6 +1025,7 @@ class RawCameraModule : Module() {
               set(CaptureRequest.SENSOR_FRAME_DURATION, exposureTimeNs)
               set(CaptureRequest.CONTROL_AWB_LOCK, true)
               set(CaptureRequest.CONTROL_AF_MODE, afMode)
+              if (hasAutofocus) set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
               set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
               set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
             }.build())
@@ -951,6 +1038,12 @@ class RawCameraModule : Module() {
               result: TotalCaptureResult
             ) {
               if (finished.get()) return
+              logCaptureResult("RAW", result, afWaitMs)
+              val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+              if (hasAutofocus && afState != null && afState != CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) {
+                finishWithError("RAW_AF_LOCK_LOST", "Le verrouillage de la mise au point a été perdu pendant la rafale")
+                return
+              }
               val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP)
               if (timestamp == null) {
                 finishWithError("MISSING_SENSOR_TIMESTAMP", "Le resultat de capture ne contient pas SENSOR_TIMESTAMP")
@@ -972,70 +1065,126 @@ class RawCameraModule : Module() {
               finishWithError("RAW_CAPTURE_ABORTED", "La sequence de capture RAW a ete interrompue")
             }
           }, handler)
+          burstSubmitted = true
         } catch (e: Exception) {
           finishWithError("RAW_CAPTURE_FAILED", "Impossible de lancer la rafale RAW: ${e.message}")
         }
       }
 
-      convergenceTimeout = Runnable {
-        val previewResult = convergedPreviewResult
-        if (previewResult != null) {
-          startBurstCapture(previewResult)
-        } else {
-          finishWithError("AE_CONVERGENCE_TIMEOUT", "La mesure AE n'a pas convergé")
-        }
+      val aeDeadline = Runnable {
+        finishWithError("AE_CONVERGENCE_TIMEOUT", "La mesure AE n'a pas convergé")
       }
-      handler.postDelayed(convergenceTimeout!!, 1_000)
-      try {
-        session.setRepeatingRequest(previewBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-          override fun onCaptureCompleted(
-            session: CameraCaptureSession,
-            request: CaptureRequest,
-            result: TotalCaptureResult
-          ) {
-            if (captureStarted.get() || finished.get()) return
-            val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
-            val aeReady = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-              aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
-              aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
-            if (!aeReady) return
-            convergedPreviewResult = result
-            if (afMode == CaptureRequest.CONTROL_AF_MODE_OFF) {
-              startBurstCapture(result)
-              return
+      val afDeadline = Runnable {
+        finishWithError("RAW_AF_TIMEOUT", "L'autofocus n'a pas verrouillé la mise au point dans le délai imparti")
+      }
+      var afStartSequenceId: Int? = null
+      val focusCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(
+          session: CameraCaptureSession,
+          request: CaptureRequest,
+          timestamp: Long,
+          frameNumber: Long
+        ) {
+          if (request === afStartRequest) afStartFrameNumber = frameNumber
+        }
+
+        override fun onCaptureCompleted(
+          session: CameraCaptureSession,
+          request: CaptureRequest,
+          result: TotalCaptureResult
+        ) {
+          if (captureStarted || finished.get()) return
+
+          val afStartTime = afStartedAt
+          if (afStartTime != null) {
+            val triggerFrame = afStartFrameNumber ?: return
+            // Les résultats des images précédant START peuvent arriver pendant l'attente AF.
+            if (result.frameNumber < triggerFrame) return
+            logCaptureResult("RAW_AF", result, SystemClock.elapsedRealtime() - afStartTime)
+            when (result.get(CaptureResult.CONTROL_AF_STATE)) {
+              CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> {
+                finishAfWait("FOCUSED_LOCKED")
+                startBurstCapture(result)
+              }
+              CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ->
+                finishWithError("RAW_AF_NOT_FOCUSED", "L'autofocus a terminé sans réussir la mise au point")
             }
+            return
+          }
+
+          val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+          val aeReady = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+          if (!aeReady) return
+          handler.removeCallbacks(aeDeadline)
+          if (!hasAutofocus) {
+            afWaitMs = 0L
+            logCaptureResult("RAW_AF_OFF", result, afWaitMs)
+            startBurstCapture(result)
+            return
+          }
+
+          try {
             previewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
             previewBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
             previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            try {
-              session.capture(previewBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(
-                  session: CameraCaptureSession,
-                  request: CaptureRequest,
-                  afResult: TotalCaptureResult
-                ) {
-                  val afState = afResult.get(CaptureResult.CONTROL_AF_STATE)
-                  if (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
-                    startBurstCapture(afResult)
-                  }
-                }
-              }, handler)
-            } catch (e: Exception) {
-              Log.w(TAG, "AF indisponible, capture sans verrouillage: ${e.message}", e)
-              startBurstCapture(result)
-            } finally {
-              previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-            }
+            val triggerRequest = previewBuilder.build()
+            afStartRequest = triggerRequest
+            afStartedAt = SystemClock.elapsedRealtime()
+            convergenceTimeout = afDeadline
+            handler.postDelayed(afDeadline, 3_000)
+            afStartSequenceId = session.capture(triggerRequest, this, handler)
+            previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(previewBuilder.build(), this, handler)
+          } catch (e: Exception) {
+            finishWithError("RAW_AF_TRIGGER_FAILED", "Impossible de démarrer l'autofocus : ${e.message}")
           }
-        }, handler)
-      } catch (e: Exception) {
-        convergenceTimeout?.let { handler.removeCallbacks(it) }
-        finishWithError("PREVIEW_REQUEST_FAILED", "Impossible de demarrer la previsualisation Camera2: ${e.message}")
+        }
+
+        override fun onCaptureFailed(
+          session: CameraCaptureSession,
+          request: CaptureRequest,
+          failure: CaptureFailure
+        ) {
+          if (!captureStarted && request === afStartRequest) {
+            finishWithError("RAW_AF_TRIGGER_FAILED", "La requête autofocus a échoué (raison ${failure.reason})")
+          }
+        }
+
+        override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+          if (!captureStarted && sequenceId == afStartSequenceId) {
+            finishWithError("RAW_AF_TRIGGER_FAILED", "La requête autofocus a été interrompue")
+          }
+        }
       }
+
+      convergenceTimeout = aeDeadline
+      handler.postDelayed(aeDeadline, 1_000)
+      previewNeedsRestore = true
+      session.setRepeatingRequest(previewBuilder.build(), focusCallback, handler)
     }
 
-    startSessionCapture()
+    try {
+      rawReader.setOnImageAvailableListener({ reader ->
+        val image = try {
+          reader.acquireNextImage()
+        } catch (e: Exception) {
+          finishWithError("RAW_IMAGE_ACQUIRE_FAILED", "Impossible de récupérer une image RAW : ${e.message}")
+          return@setOnImageAvailableListener
+        } ?: return@setOnImageAvailableListener
+        if (finished.get() || !burstSubmitted) {
+          image.close()
+          return@setOnImageAvailableListener
+        }
+        val timestamp = image.timestamp
+        val matchingResult = resultMap.remove(timestamp)
+        if (matchingResult != null) processMatch(image, matchingResult) else imageMap[timestamp] = image
+      }, handler)
+      startSessionCapture()
+    } catch (e: Exception) {
+      finishWithError("PREVIEW_REQUEST_FAILED", "Impossible de préparer la capture RAW : ${e.message}")
+    }
   }
 
   private fun fuseAndSaveRawBurst(
