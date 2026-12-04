@@ -25,13 +25,18 @@ import {
     TouchableOpacity,
     useWindowDimensions,
     View,
+    type LayoutChangeEvent,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 const ACTIVE_COLOR = "#FFD60A";
 const CAPTURE_MODES = ["JPEG", "RAW"] as const;
 const DEFAULT_BURST_COUNT = 8;
 const IS_ANDROID = Platform.OS === "android";
+
+function logLayout(name: string, { nativeEvent: { layout } }: LayoutChangeEvent) {
+  console.log(`[UI][Layout] ${name}`, layout);
+}
 
 export default function Index() {
   const [cameraPermissionGranted, setCameraPermissionGranted] = useState<
@@ -49,7 +54,7 @@ export default function Index() {
   const [cameraFacing, setCameraFacing] = useState<"back" | "front">("back");
   const [captureMode, setCaptureMode] =
     useState<(typeof CAPTURE_MODES)[number]>("JPEG");
-  const [previewArea, setPreviewArea] = useState({ width: 0, height: 0 });
+  const [previewHeight, setPreviewHeight] = useState(0);
   const isTakingPhotoRef = useRef(false);
   const [isTakingPhoto, setIsTakingPhoto] = useState(false);
   const processingCompleteRef = useRef(false);
@@ -88,7 +93,12 @@ export default function Index() {
   };
   const [burstError, setBurstError] = useState<string | null>(null);
 
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const { height: windowHeight } = useWindowDimensions();
+  const { top, right, bottom, left } = useSafeAreaInsets();
+
+  useEffect(() => {
+    console.log("[UI][Layout] safeAreaInsets", { top, right, bottom, left });
+  }, [top, right, bottom, left]);
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
@@ -193,11 +203,6 @@ export default function Index() {
     }
   }, [mediaPermission, requestMediaPermission]);
 
-  const { width: availableWidth, height: availableHeight } = previewArea;
-  const previewRatio = windowHeight >= windowWidth ? 3 / 4 : 4 / 3;
-  const previewWidth = Math.min(availableWidth, availableHeight * previewRatio);
-  const previewHeight = previewWidth / previewRatio;
-
   useEffect(() => {
     console.log("[UI][Boutons] État affichage:", {
       cameraPermissionLoaded: cameraPermissionGranted !== null,
@@ -214,7 +219,6 @@ export default function Index() {
       fusionTimeMs,
       errorBannerVisible: burstError !== null,
       windowHeight,
-      availableHeight,
       previewHeight,
     });
   }, [
@@ -228,7 +232,6 @@ export default function Index() {
     fusionTimeMs,
     burstError,
     windowHeight,
-    availableHeight,
     previewHeight,
   ]);
 
@@ -412,10 +415,13 @@ export default function Index() {
   const dngOptionDisabled = isCapturingRaw || processingStatus === "processing";
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView
+      style={styles.container}
+      onLayout={(event) => logLayout("SafeAreaView / mainContainer", event)}
+    >
       <StatusBar hidden />
       {IS_ANDROID && (
-        <View style={styles.topBar}>
+        <View style={styles.topBar} onLayout={(event) => logLayout("topBar", event)}>
           <TouchableOpacity
             style={[styles.toolbarButton, dngOptionDisabled && styles.buttonDisabled]}
             disabled={dngOptionDisabled}
@@ -467,13 +473,12 @@ export default function Index() {
 
       <View
         style={styles.previewArea}
-        onLayout={({ nativeEvent: { layout: { width, height } } }) => {
-          setPreviewArea((area) =>
-            area.width === width && area.height === height ? area : { width, height },
-          );
+        onLayout={(event) => {
+          logLayout("previewArea", event);
+          setPreviewHeight(event.nativeEvent.layout.height);
         }}
       >
-        <View style={[styles.cameraFrame, { width: previewWidth, height: previewHeight }]}>
+        <View style={styles.cameraFrame} onLayout={(event) => logLayout("cameraFrame", event)}>
           {IS_ANDROID ? (
             <RawCameraPreview style={StyleSheet.absoluteFill} />
           ) : (
@@ -520,9 +525,10 @@ export default function Index() {
         </View>
       </View>
 
-      <View style={styles.bottomBar}>
+      <View style={styles.bottomBar} onLayout={(event) => logLayout("bottomBar", event)}>
         <TouchableOpacity
           style={[styles.captureButtonOuter, shutterDisabled && styles.buttonDisabled]}
+          onLayout={(event) => logLayout("shutter (relative to bottomBar)", event)}
           activeOpacity={0.7}
           disabled={shutterDisabled}
           accessibilityRole="button"
@@ -603,10 +609,12 @@ const styles = StyleSheet.create({
   previewArea: {
     flex: 1,
     marginHorizontal: 8,
-    alignItems: "center",
-    justifyContent: "center",
+    // Leave 4 dp of the footer's 12 dp top padding above the shutter.
+    marginBottom: -8,
   },
   cameraFrame: {
+    flex: 1,
+    borderRadius: 12,
     overflow: "hidden",
     backgroundColor: "#000",
   },
