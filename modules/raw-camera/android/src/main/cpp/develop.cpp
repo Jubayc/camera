@@ -87,12 +87,14 @@ static inline float localToneMapGain(float meanLuma) {
   return std::clamp(kLocalTarget / meanLuma, 1.0f, kLocalMaxGain);
 }
 
-static std::vector<float> computeLocalToneMap(
+constexpr int kGridCols = 16;
+constexpr int kGridRows = 12;
+constexpr int kToneParameterCount = 2 + kGridCols * kGridRows;
+
+static std::vector<float> computeLocalToneGrid(
     const std::vector<float>& luminanceValues,
     int width,
     int height) {
-  constexpr int kGridCols = 16;
-  constexpr int kGridRows = 12;
   std::vector<float> grid(static_cast<size_t>(kGridCols) * kGridRows, 1.0f);
   std::vector<float> meanValues(static_cast<size_t>(kGridCols) * kGridRows, 0.0f);
 
@@ -143,7 +145,10 @@ static std::vector<float> computeLocalToneMap(
 
   blurPass(grid);
   blurPass(grid);
+  return grid;
+}
 
+static std::vector<float> interpolateLocalToneMap(const float* grid, int width, int height) {
   std::vector<float> localToneMap(static_cast<size_t>(width) * height, 1.0f);
   for (int y = 0; y < height; ++y) {
     const float gy = std::clamp((y + 0.5f) * static_cast<float>(kGridRows) / static_cast<float>(height), 0.0f, static_cast<float>(kGridRows - 1));
@@ -321,7 +326,14 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     jfloat gainGe,
     jfloat gainGo,
     jfloat gainB,
-    jfloatArray colorMatrix) {
+    jfloatArray colorMatrix,
+    jfloatArray sharedToneParameters,
+    jboolean reuseToneParameters) {
+  if ((reuseToneParameters && sharedToneParameters == nullptr) ||
+      (sharedToneParameters != nullptr &&
+       env->GetArrayLength(sharedToneParameters) != kToneParameterCount)) {
+    return nullptr;
+  }
   if (rawBuffer == nullptr || width <= 0 || height <= 0) {
     return nullptr;
   }
@@ -418,11 +430,20 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       }
     }
   }
-  const float globalGain = medianLuminance >= 1.0e-6f
+  float globalGain = medianLuminance >= 1.0e-6f
       ? std::clamp(kTargetMedian / medianLuminance, 1.0f, 4.0f)
       : 4.0f;
 
-  std::vector<float> localToneMap = computeLocalToneMap(luminanceHistogram, width, height);
+  std::array<float, kToneParameterCount> toneParameters{};
+  if (reuseToneParameters) {
+    env->GetFloatArrayRegion(sharedToneParameters, 0, kToneParameterCount, toneParameters.data());
+    if (env->ExceptionCheck()) return nullptr;
+    globalGain = toneParameters[0];
+  } else {
+    const auto grid = computeLocalToneGrid(luminanceHistogram, width, height);
+    std::copy(grid.begin(), grid.end(), toneParameters.begin() + 2);
+  }
+  const auto localToneMap = interpolateLocalToneMap(toneParameters.data() + 2, width, height);
   float localToneMin = 1.0f;
   float localToneMax = 1.0f;
   float localToneMean = 1.0f;
@@ -468,6 +489,14 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     }
   }
   shoulderW = std::max(0.8f, shoulderW);
+  if (reuseToneParameters) {
+    shoulderW = toneParameters[1];
+  } else if (sharedToneParameters != nullptr) {
+    toneParameters[0] = globalGain;
+    toneParameters[1] = shoulderW;
+    env->SetFloatArrayRegion(sharedToneParameters, 0, kToneParameterCount, toneParameters.data());
+    if (env->ExceptionCheck()) return nullptr;
+  }
 
   std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4U, 0);
   const int workers = std::max(1, std::min(4, static_cast<int>(std::thread::hardware_concurrency())));

@@ -100,8 +100,10 @@ class RawCameraModule : Module() {
     gainGe: Float,
     gainGo: Float,
     gainB: Float,
-    colorMatrix: FloatArray
-  ): ByteArray
+    colorMatrix: FloatArray,
+    sharedToneParameters: FloatArray?,
+    reuseToneParameters: Boolean
+  ): ByteArray?
 
   companion object {
     init {
@@ -1176,12 +1178,16 @@ class RawCameraModule : Module() {
         "raw_cfa_mean_after_black_sub=R=${meanBeforeGain.r},Gr=${meanBeforeGain.gr},Gb=${meanBeforeGain.gb},B=${meanBeforeGain.b}"
     )
 
-    val demosaicStartedAt = SystemClock.elapsedRealtime()
-    var rgbaBytes: ByteArray
-    val demosaicMode = "rcd"
-    try {
-      rgbaBytes = nativeDevelopRaw(
-        rawBuffer = outputBuffer,
+    val orientation = sensorExifOrientation(characteristics)
+
+    val compareBurst = frames.size == 8
+    // Gain global, seuil des hautes lumières et grille de gains locaux du développement natif.
+    val sharedToneParameters = if (compareBurst) FloatArray(2 + 16 * 12) else null
+
+    fun developJpeg(rawBuffer: ByteBuffer, variant: String, reuseToneParameters: Boolean): ByteArray {
+      val developStartedAt = SystemClock.elapsedRealtime()
+      val rgbaBytes = nativeDevelopRaw(
+        rawBuffer = rawBuffer,
         width = width,
         height = height,
         cfaPattern = cfaPattern,
@@ -1191,76 +1197,67 @@ class RawCameraModule : Module() {
         gainGe = gains[1],
         gainGo = gains[2],
         gainB = gains[3],
-        colorMatrix = colorMatrix
+        colorMatrix = colorMatrix,
+        sharedToneParameters = sharedToneParameters,
+        reuseToneParameters = reuseToneParameters
       ) ?: throw IllegalStateException("nativeDevelopRaw a retourné null pour ${width}x${height}")
-      val demosaicMs = SystemClock.elapsedRealtime() - demosaicStartedAt
-      Log.d("RAW_TIMING", "demosaic_ms=$demosaicMs demosaic_mode=$demosaicMode")
-      val meanAfterDemosaic = rgbaMean(rgbaBytes)
+      val nativeDevelopMs = SystemClock.elapsedRealtime() - developStartedAt
+      val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      val jpegBytes = try {
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgbaBytes))
+        bitmapToJpegWithOrientation(bitmap, orientation)
+      } finally {
+        bitmap.recycle()
+      }
+      Log.d(
+        "RAW_TIMING",
+        "burst_id=$timestamp image=$variant demosaic_mode=rcd native_develop_ms=$nativeDevelopMs " +
+          "develop_ms=${SystemClock.elapsedRealtime() - developStartedAt}"
+      )
+      val rgbMean = rgbaMean(rgbaBytes)
       Log.d(
         "DEVELOP",
-        "demosaic_mode=${demosaicMode} mean_rgb_before_demosaic=${meanAfterGain.r},${meanAfterGain.gr},${meanAfterGain.gb},${meanAfterGain.b} " +
-          "mean_rgb_after_demosaic=${meanAfterDemosaic.first},${meanAfterDemosaic.second},${meanAfterDemosaic.third}"
+        "burst_id=$timestamp image=$variant mean_rgb_final=${rgbMean.first},${rgbMean.second},${rgbMean.third} " +
+          "source=${colorCalibration.source}"
       )
-    } catch (e: Exception) {
-      Log.e(
-        "DEVELOP",
-        "etape conversion_couleur width=${width} height=${height} cfa=${cfaPattern} source=${colorCalibration.source} gains=[${gains[0]},${gains[1]},${gains[2]},${gains[3]}]",
-        e
-      )
-      throw e
+      return jpegBytes
     }
 
-    val developStartedAt = SystemClock.elapsedRealtime()
-    var bitmap: Bitmap
-    try {
-      bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-      val rgbaBuffer = ByteBuffer.wrap(rgbaBytes)
-      bitmap.copyPixelsFromBuffer(rgbaBuffer)
-    } catch (e: Exception) {
-      Log.e("DEVELOP", "etape bitmap_create size=${width}x${height} rgbaBytes=${rgbaBytes.size}", e)
-      throw e
-    }
-
-    var jpegBytes: ByteArray
-    var jpegUri: Uri
-    try {
-      val orientation = sensorExifOrientation(characteristics)
-      jpegBytes = bitmapToJpegWithOrientation(bitmap, orientation)
-    } catch (e: Exception) {
-      Log.e("DEVELOP", "etape jpeg_encode size=${width}x${height}", e)
-      throw e
-    }
-
-    try {
-      jpegUri = saveDevelopedJpegToMediaStore(context, jpegBytes, "IMG_${timestamp}_bilinear.jpg")
-    } catch (e: Exception) {
-      Log.e("DEVELOP", "etape media_store_write file=IMG_${timestamp}_bilinear.jpg", e)
-      throw e
-    }
-
-    try {
-      val fileDescriptor = resolver.openFileDescriptor(jpegUri, "rw")
-        ?: throw IllegalStateException("Impossible d'ouvrir le FileDescriptor EXIF pour ${jpegUri}")
-      try {
-        val exif = ExifInterface(fileDescriptor.fileDescriptor)
-        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-        exif.saveAttributes()
-      } finally {
-        fileDescriptor.close()
+    val fusedJpeg = developJpeg(outputBuffer, "FUSED_RAW", reuseToneParameters = false)
+    val singleJpegUri = if (compareBurst) {
+      // JNI attend un RAW16 contigu. La sortie de fusion a déjà été développée et écrite en DNG.
+      val referencePixels = reference.pixels.duplicate().order(ByteOrder.nativeOrder())
+      outputBuffer.clear()
+      for (y in 0 until height) {
+        val rowOffset = y * reference.rowStride
+        for (x in 0 until width) {
+          outputBuffer.putShort(referencePixels.getShort(rowOffset + x * reference.pixelStride))
+        }
       }
+      outputBuffer.rewind()
+      saveDevelopedJpegToMediaStore(
+        context,
+        developJpeg(outputBuffer, "SINGLE_RAW", reuseToneParameters = true),
+        "IMG_${timestamp}_SINGLE_RAW.jpg"
+      )
+    } else {
+      null
+    }
+    val fusedJpegName = if (compareBurst) "IMG_${timestamp}_FUSED_RAW.jpg" else "IMG_${timestamp}_bilinear.jpg"
+    val jpegUri = try {
+      saveDevelopedJpegToMediaStore(context, fusedJpeg, fusedJpegName)
     } catch (e: Exception) {
-      Log.e("DEVELOP", "etape exif_write uri=${jpegUri}", e)
+      if (singleJpegUri != null) {
+        try {
+          if (resolver.delete(singleJpegUri, null, null) == 0) {
+            Log.w(TAG, "Impossible de supprimer la photo JPEG partielle: $singleJpegUri")
+          }
+        } catch (cleanupError: Exception) {
+          e.addSuppressed(cleanupError)
+        }
+      }
       throw e
     }
-
-    val developMs = SystemClock.elapsedRealtime() - developStartedAt
-    Log.d("RAW_TIMING", "develop_ms=$developMs")
-
-    val rgbMean = rgbaMean(rgbaBytes)
-    Log.d(
-      "DEVELOP",
-      "mean_rgb_final=${rgbMean.first},${rgbMean.second},${rgbMean.third} source=${colorCalibration.source}"
-    )
 
     return mapOf<String, Any>(
       "count" to frames.size,
