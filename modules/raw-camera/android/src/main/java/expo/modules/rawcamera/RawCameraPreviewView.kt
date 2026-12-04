@@ -9,7 +9,7 @@ import android.view.TextureView
 import android.view.WindowManager
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.views.ExpoView
-import kotlin.math.min
+import kotlin.math.max
 
 class RawCameraPreviewView(
   context: Context,
@@ -71,7 +71,9 @@ class RawCameraPreviewView(
   override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 
   private fun applyPreviewTransform() {
-    if (width == 0 || height == 0 || previewBufferWidth == 0 || previewBufferHeight == 0) return
+    val viewWidth = textureView.width.toFloat()
+    val viewHeight = textureView.height.toFloat()
+    if (viewWidth == 0f || viewHeight == 0f || previewBufferWidth == 0 || previewBufferHeight == 0) return
 
     val displayRotation = (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
       .defaultDisplay.rotation
@@ -83,31 +85,28 @@ class RawCameraPreviewView(
     }
 
     val sensorDegrees = sensorOrientation % 360
-    val manualRotationDegrees = 0f
+    // TextureView already applies sensor orientation to the Camera2 buffer.
+    val swapAxes = sensorDegrees == 90 || sensorDegrees == 270
+    val orientedWidth = (if (swapAxes) previewBufferHeight else previewBufferWidth).toFloat()
+    val orientedHeight = (if (swapAxes) previewBufferWidth else previewBufferHeight).toFloat()
+    val scale = max(viewWidth / orientedWidth, viewHeight / orientedHeight)
 
-    val rotatedWidth = previewBufferWidth.toFloat()
-    val rotatedHeight = previewBufferHeight.toFloat()
-    val scale = min(width.toFloat() / rotatedWidth, height.toFloat() / rotatedHeight)
-    val offsetX = (width.toFloat() - rotatedWidth * scale) / 2f
-    val offsetY = (height.toFloat() - rotatedHeight * scale) / 2f
-
-    val transform = Matrix()
-    val centerX = rotatedWidth / 2f
-    val centerY = rotatedHeight / 2f
-    if (manualRotationDegrees != 0f) {
-      transform.setRotate(manualRotationDegrees, centerX, centerY)
-    } else {
-      transform.reset()
+    // The texture already spans the view. Map that rectangle to the centered crop.
+    val scaleX = orientedWidth * scale / viewWidth * (if (frontFacing) -1f else 1f)
+    val scaleY = orientedHeight * scale / viewHeight
+    val translationX = (viewWidth - viewWidth * scaleX) / 2f
+    val translationY = (viewHeight - viewHeight * scaleY) / 2f
+    val transform = Matrix().apply {
+      setScale(scaleX, scaleY)
+      postTranslate(translationX, translationY)
     }
-    if (frontFacing) {
-      transform.postScale(-1f, 1f, centerX, centerY)
-    }
-    transform.postScale(scale, scale, centerX, centerY)
-    transform.postTranslate(offsetX, offsetY)
 
     Log.d(
       "RawCameraPreview",
-      "setTransform sensorOrientation=$sensorDegrees displayRotation=$displayDegrees view=${width}x${height} buffer=${previewBufferWidth}x${previewBufferHeight} finalRotation=${manualRotationDegrees} scale=$scale"
+      "setTransform sensorOrientation=$sensorDegrees displayRotation=$displayDegrees " +
+        "view=${viewWidth.toInt()}x${viewHeight.toInt()} buffer=${previewBufferWidth}x${previewBufferHeight} " +
+        "oriented=${orientedWidth.toInt()}x${orientedHeight.toInt()} finalRotation=0 scale=$scale " +
+        "scaleX=$scaleX scaleY=$scaleY translationX=$translationX translationY=$translationY"
     )
     textureView.setTransform(transform)
   }
