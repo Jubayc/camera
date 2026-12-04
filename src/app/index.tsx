@@ -415,7 +415,7 @@ export default function Index() {
   const shutterDisabled =
     !IS_ANDROID ||
     cameraControlsDisabled ||
-    (rawMode && processingStatus === "processing");
+    processingStatus === "processing";
   const dngOptionDisabled = isCapturingRaw || processingStatus === "processing";
 
   return (
@@ -500,30 +500,18 @@ export default function Index() {
               <View style={[styles.horizontalGridLine, { top: "66.667%" }]} />
             </View>
           )}
-          {IS_ANDROID && !cameraReady && !burstError ? (
+          {IS_ANDROID &&
+          !cameraReady &&
+          !burstError &&
+          !isCapturingRaw &&
+          processingStatus !== "processing" ? (
             <View pointerEvents="none" style={styles.rawLoadingOverlay}>
               <ActivityIndicator size="large" color="#fff" />
               <Text style={styles.rawLoadingTitle}>Ouverture de Camera2…</Text>
             </View>
-          ) : isCapturingRaw ? (
+          ) : !isCapturingRaw && processingStatus === "saved" ? (
             <View pointerEvents="none" style={styles.rawLoadingOverlay}>
-              <ActivityIndicator size="large" color="#fff" />
-              <Text style={styles.rawLoadingTitle}>
-                Rafale RAW Camera2 en cours
-              </Text>
-              <Text style={styles.rawLoadingSub}>
-                Convergence 3A et capture des images...
-              </Text>
-            </View>
-          ) : processingStatus === "processing" ||
-            processingStatus === "saved" ? (
-            <View pointerEvents="none" style={styles.rawLoadingOverlay}>
-              {processingStatus === "processing" && (
-                <ActivityIndicator size="large" color="#fff" />
-              )}
-              <Text style={styles.rawLoadingTitle}>
-                {processingStatus === "processing" ? "Traitement…" : "Enregistré"}
-              </Text>
+              <Text style={styles.rawLoadingTitle}>Enregistré</Text>
             </View>
           ) : null}
         </View>
@@ -658,11 +646,6 @@ const styles = StyleSheet.create({
     color: "#ffffff",
     fontSize: 16,
     fontWeight: "bold",
-    textAlign: "center",
-  },
-  rawLoadingSub: {
-    color: "#888888",
-    fontSize: 13,
     textAlign: "center",
   },
   errorText: {
