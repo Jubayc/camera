@@ -33,6 +33,10 @@ const ACTIVE_COLOR = "#FFD60A";
 const CAPTURE_MODES = ["JPEG", "RAW"] as const;
 const DEFAULT_BURST_COUNT = 8;
 const IS_ANDROID = Platform.OS === "android";
+const SHUTTER_TOP = 12;
+const SHUTTER_SIZE = 78;
+const PREVIEW_BELOW_SHUTTER = 8;
+const PREVIEW_OVERLAP = SHUTTER_TOP + SHUTTER_SIZE + PREVIEW_BELOW_SHUTTER;
 
 function logLayout(name: string, { nativeEvent: { layout } }: LayoutChangeEvent) {
   console.log(`[UI][Layout] ${name}`, layout);
@@ -609,8 +613,7 @@ const styles = StyleSheet.create({
   previewArea: {
     flex: 1,
     marginHorizontal: 8,
-    // Leave 4 dp of the footer's 12 dp top padding above the shutter.
-    marginBottom: -8,
+    marginBottom: -PREVIEW_OVERLAP,
   },
   cameraFrame: {
     flex: 1,
@@ -670,9 +673,10 @@ const styles = StyleSheet.create({
   bottomBar: {
     minHeight: 178,
     alignItems: "center",
-    paddingTop: 12,
+    zIndex: 1,
+    paddingTop: PREVIEW_OVERLAP,
     paddingHorizontal: 16,
-    paddingBottom: 16,
+    paddingBottom: 12,
   },
   fusionTimeText: {
     color: "#aaa",
@@ -680,9 +684,13 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
   captureButtonOuter: {
-    width: 78,
-    height: 78,
-    borderRadius: 39,
+    position: "absolute",
+    top: SHUTTER_TOP,
+    alignSelf: "center",
+    zIndex: 1,
+    width: SHUTTER_SIZE,
+    height: SHUTTER_SIZE,
+    borderRadius: SHUTTER_SIZE / 2,
     borderWidth: 3,
     borderColor: "#555",
     justifyContent: "center",
@@ -697,7 +705,6 @@ const styles = StyleSheet.create({
   modeSelector: {
     flexDirection: "row",
     gap: 12,
-    marginTop: 4,
   },
   modeButton: {
     minWidth: 60,
