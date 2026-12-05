@@ -5,15 +5,80 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+using DevelopClock = std::chrono::steady_clock;
+using DevelopDuration = DevelopClock::duration;
+
+static double milliseconds(DevelopDuration elapsed) {
+  return std::chrono::duration<double, std::milli>(elapsed).count();
+}
+
+struct SampledTiming {
+  DevelopDuration elapsed{};
+  DevelopDuration clockProbe{};
+  size_t samples = 0;
+
+  void merge(const SampledTiming& other) {
+    elapsed += other.elapsed;
+    clockProbe += other.clockProbe;
+    samples += other.samples;
+  }
+
+  double estimatedMilliseconds(size_t pixelCount) const {
+    const auto adjusted = std::max(DevelopDuration::zero(), elapsed - clockProbe);
+    return samples == 0 ? 0.0 : milliseconds(adjusted) * pixelCount / samples;
+  }
+};
+
+static bool samplePixelTiming(size_t index) {
+  // Sample once per 256 pixels, rotating the position to cover both Bayer parities.
+  constexpr size_t mask = 255U;
+  return (index & mask) == ((index >> 8U) & mask);
+}
+
+template <bool Measure>
+class PixelTimer {
+ public:
+  PixelTimer() {
+    if constexpr (Measure) {
+      const auto probeStarted = DevelopClock::now();
+      started_ = DevelopClock::now();
+      clockProbe_ = started_ - probeStarted;
+    }
+  }
+
+  void restart() {
+    if constexpr (Measure) started_ = DevelopClock::now();
+  }
+
+  template <typename T>
+  void finishStage(SampledTiming& timing, const T& result) {
+    if constexpr (Measure) {
+      // Make the NDK compiler evaluate the sampled result before reading the clock.
+      __asm__ __volatile__("" : : "m"(result) : "memory");
+      const auto now = DevelopClock::now();
+      timing.elapsed += now - started_;
+      timing.clockProbe += clockProbe_;
+      ++timing.samples;
+      restart();
+    }
+  }
+
+ private:
+  DevelopClock::time_point started_;
+  DevelopDuration clockProbe_{};
+};
 
 constexpr float kToneCurveStrength = 0.12f;
 constexpr float kSaturationMultiplier = 1.15f;
@@ -94,9 +159,12 @@ constexpr int kToneParameterCount = 2 + kGridCols * kGridRows;
 static std::vector<float> computeLocalToneGrid(
     const std::vector<float>& luminanceValues,
     int width,
-    int height) {
+    int height,
+    DevelopDuration& allocationTime) {
+  const auto allocationStarted = DevelopClock::now();
   std::vector<float> grid(static_cast<size_t>(kGridCols) * kGridRows, 1.0f);
   std::vector<float> meanValues(static_cast<size_t>(kGridCols) * kGridRows, 0.0f);
+  allocationTime += DevelopClock::now() - allocationStarted;
 
   const int tileWidth = std::max(1, (width + kGridCols - 1) / kGridCols);
   const int tileHeight = std::max(1, (height + kGridRows - 1) / kGridRows);
@@ -124,7 +192,9 @@ static std::vector<float> computeLocalToneGrid(
   }
 
   auto blurPass = [&](std::vector<float>& values) {
+    const auto blurAllocationStarted = DevelopClock::now();
     std::vector<float> blurred(values.size(), 1.0f);
+    allocationTime += DevelopClock::now() - blurAllocationStarted;
     for (int gy = 0; gy < kGridRows; ++gy) {
       for (int gx = 0; gx < kGridCols; ++gx) {
         double sum = 0.0;
@@ -148,8 +218,11 @@ static std::vector<float> computeLocalToneGrid(
   return grid;
 }
 
-static std::vector<float> interpolateLocalToneMap(const float* grid, int width, int height) {
+static std::vector<float> interpolateLocalToneMap(
+    const float* grid, int width, int height, DevelopDuration& allocationTime) {
+  const auto allocationStarted = DevelopClock::now();
   std::vector<float> localToneMap(static_cast<size_t>(width) * height, 1.0f);
+  allocationTime += DevelopClock::now() - allocationStarted;
   for (int y = 0; y < height; ++y) {
     const float gy = std::clamp((y + 0.5f) * static_cast<float>(kGridRows) / static_cast<float>(height), 0.0f, static_cast<float>(kGridRows - 1));
     const int y0 = std::min(kGridRows - 1, static_cast<int>(std::floor(gy)));
@@ -222,6 +295,22 @@ static std::array<float, 3> applyColorTransform(
   return linear;
 }
 
+struct DevelopBandTimings {
+  SampledTiming colorTransform;
+  SampledTiming tonePreparation;
+  SampledTiming gamma;
+  SampledTiming toneCurve;
+  SampledTiming quantize;
+
+  void merge(const DevelopBandTimings& other) {
+    colorTransform.merge(other.colorTransform);
+    tonePreparation.merge(other.tonePreparation);
+    gamma.merge(other.gamma);
+    toneCurve.merge(other.toneCurve);
+    quantize.merge(other.quantize);
+  }
+};
+
 struct DevelopBandTask {
   const float* demosaicedRgb;
   int width;
@@ -233,6 +322,7 @@ struct DevelopBandTask {
   int yEnd;
   uint8_t* rgba;
   std::array<double, 15>* sums;
+  DevelopBandTimings* timings;
 };
 
 static void processDevelopBand(const DevelopBandTask& task) {
@@ -241,71 +331,86 @@ static void processDevelopBand(const DevelopBandTask& task) {
   constexpr float kShoulderStart = 0.8f;
   for (int y = task.yStart; y < task.yEnd; ++y) {
     for (int x = 0; x < width; ++x) {
-      const size_t rgbIndex = static_cast<size_t>(y * width + x) * 3U;
-      const std::array<float, 3> demosaiced = {
-          task.demosaicedRgb[rgbIndex],
-          task.demosaicedRgb[rgbIndex + 1],
-          task.demosaicedRgb[rgbIndex + 2]};
-      const auto matrixRgb = applyColorTransform(demosaiced, task.colorMatrix);
-      const float localGain = task.localToneMap != nullptr
-          ? task.localToneMap[static_cast<size_t>(y * task.width + x)]
-          : 1.0f;
-      const std::array<float, 3> gained = {
-          std::max(0.0f, matrixRgb[0]) * task.globalGain * localGain,
-          std::max(0.0f, matrixRgb[1]) * task.globalGain * localGain,
-          std::max(0.0f, matrixRgb[2]) * task.globalGain * localGain};
-      const float gainedLuminance = luminance(gained);
-      const float shoulderLuminance = shoulderCompress(gainedLuminance, kShoulderStart, task.shoulderEnd);
-      const float highlightFactor =
-          gainedLuminance > 1.0e-6f ? shoulderLuminance / gainedLuminance : 0.0f;
-      std::array<float, 3> highlighted = {
-          gained[0] * highlightFactor,
-          gained[1] * highlightFactor,
-          gained[2] * highlightFactor};
-      const float highlightedLuminance = luminance(highlighted);
-      if (std::max({highlighted[0], highlighted[1], highlighted[2]}) > 1.0f) {
-        highlighted = blendToGrayAtSameLuminance(highlighted, highlightedLuminance);
+      const size_t pixelIndex = static_cast<size_t>(y * width + x);
+      const auto processPixel = [&](auto measure) {
+        const size_t rgbIndex = pixelIndex * 3U;
+        const std::array<float, 3> demosaiced = {
+            task.demosaicedRgb[rgbIndex],
+            task.demosaicedRgb[rgbIndex + 1],
+            task.demosaicedRgb[rgbIndex + 2]};
+        PixelTimer<decltype(measure)::value> timer;
+        const auto matrixRgb = applyColorTransform(demosaiced, task.colorMatrix);
+        timer.finishStage(task.timings->colorTransform, matrixRgb);
+        const float localGain = task.localToneMap != nullptr
+            ? task.localToneMap[static_cast<size_t>(y * task.width + x)]
+            : 1.0f;
+        const std::array<float, 3> gained = {
+            std::max(0.0f, matrixRgb[0]) * task.globalGain * localGain,
+            std::max(0.0f, matrixRgb[1]) * task.globalGain * localGain,
+            std::max(0.0f, matrixRgb[2]) * task.globalGain * localGain};
+        const float gainedLuminance = luminance(gained);
+        const float shoulderLuminance = shoulderCompress(gainedLuminance, kShoulderStart, task.shoulderEnd);
+        const float highlightFactor =
+            gainedLuminance > 1.0e-6f ? shoulderLuminance / gainedLuminance : 0.0f;
+        std::array<float, 3> highlighted = {
+            gained[0] * highlightFactor,
+            gained[1] * highlightFactor,
+            gained[2] * highlightFactor};
+        const float highlightedLuminance = luminance(highlighted);
+        if (std::max({highlighted[0], highlighted[1], highlighted[2]}) > 1.0f) {
+          highlighted = blendToGrayAtSameLuminance(highlighted, highlightedLuminance);
+        }
+        const float saturationLuminance = luminance(highlighted);
+        const std::array<float, 3> saturated = {
+            clamp01(saturationLuminance +
+                    kSaturationMultiplier * (highlighted[0] - saturationLuminance)),
+            clamp01(saturationLuminance +
+                    kSaturationMultiplier * (highlighted[1] - saturationLuminance)),
+            clamp01(saturationLuminance +
+                    kSaturationMultiplier * (highlighted[2] - saturationLuminance))};
+        timer.finishStage(task.timings->tonePreparation, saturated);
+        const std::array<float, 3> gamma = {
+            srgbGamma(saturated[0]),
+            srgbGamma(saturated[1]),
+            srgbGamma(saturated[2])};
+        timer.finishStage(task.timings->gamma, gamma);
+        const float gammaLuminance = luminance(gamma);
+        const float tonedLuminance = toneCurve(clamp01(gammaLuminance));
+        const float toneFactor =
+            gammaLuminance > 1.0e-6f ? tonedLuminance / gammaLuminance : 0.0f;
+        const std::array<float, 3> toned = {
+            clamp01(gamma[0] * toneFactor),
+            clamp01(gamma[1] * toneFactor),
+            clamp01(gamma[2] * toneFactor)};
+        timer.finishStage(task.timings->toneCurve, toned);
+        sums[0] += demosaiced[0];
+        sums[1] += demosaiced[1];
+        sums[2] += demosaiced[2];
+        sums[3] += matrixRgb[0];
+        sums[4] += matrixRgb[1];
+        sums[5] += matrixRgb[2];
+        sums[6] += gained[0];
+        sums[7] += gained[1];
+        sums[8] += gained[2];
+        sums[9] += highlighted[0];
+        sums[10] += highlighted[1];
+        sums[11] += highlighted[2];
+        sums[12] += toned[0];
+        sums[13] += toned[1];
+        sums[14] += toned[2];
+        timer.restart();
+        const size_t index = pixelIndex * 4U;
+        task.rgba[index] = static_cast<uint8_t>(std::clamp(std::lround(toned[0] * 255.0f), 0L, 255L));
+        task.rgba[index + 1] = static_cast<uint8_t>(std::clamp(std::lround(toned[1] * 255.0f), 0L, 255L));
+        task.rgba[index + 2] = static_cast<uint8_t>(std::clamp(std::lround(toned[2] * 255.0f), 0L, 255L));
+        task.rgba[index + 3] = 255;
+        timer.finishStage(task.timings->quantize, task.rgba[index]);
+      };
+      if (samplePixelTiming(pixelIndex)) {
+        processPixel(std::true_type{});
+      } else {
+        processPixel(std::false_type{});
       }
-      const float saturationLuminance = luminance(highlighted);
-      const std::array<float, 3> saturated = {
-          clamp01(saturationLuminance +
-                  kSaturationMultiplier * (highlighted[0] - saturationLuminance)),
-          clamp01(saturationLuminance +
-                  kSaturationMultiplier * (highlighted[1] - saturationLuminance)),
-          clamp01(saturationLuminance +
-                  kSaturationMultiplier * (highlighted[2] - saturationLuminance))};
-      const std::array<float, 3> gamma = {
-          srgbGamma(saturated[0]),
-          srgbGamma(saturated[1]),
-          srgbGamma(saturated[2])};
-      const float gammaLuminance = luminance(gamma);
-      const float tonedLuminance = toneCurve(clamp01(gammaLuminance));
-      const float toneFactor =
-          gammaLuminance > 1.0e-6f ? tonedLuminance / gammaLuminance : 0.0f;
-      const std::array<float, 3> toned = {
-          clamp01(gamma[0] * toneFactor),
-          clamp01(gamma[1] * toneFactor),
-          clamp01(gamma[2] * toneFactor)};
-      sums[0] += demosaiced[0];
-      sums[1] += demosaiced[1];
-      sums[2] += demosaiced[2];
-      sums[3] += matrixRgb[0];
-      sums[4] += matrixRgb[1];
-      sums[5] += matrixRgb[2];
-      sums[6] += gained[0];
-      sums[7] += gained[1];
-      sums[8] += gained[2];
-      sums[9] += highlighted[0];
-      sums[10] += highlighted[1];
-      sums[11] += highlighted[2];
-      sums[12] += toned[0];
-      sums[13] += toned[1];
-      sums[14] += toned[2];
-      const size_t index = static_cast<size_t>(y * width + x) * 4U;
-      task.rgba[index] = static_cast<uint8_t>(std::clamp(std::lround(toned[0] * 255.0f), 0L, 255L));
-      task.rgba[index + 1] = static_cast<uint8_t>(std::clamp(std::lround(toned[1] * 255.0f), 0L, 255L));
-      task.rgba[index + 2] = static_cast<uint8_t>(std::clamp(std::lround(toned[2] * 255.0f), 0L, 255L));
-      task.rgba[index + 3] = 255;
     }
   }
 }
@@ -364,38 +469,69 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
 
   const int cfaIndex = cfaPatternToIndex(pattern);
   const float normalizationRange = std::max(1.0f, whiteLevel - blackLevel);
+  auto allocationStarted = DevelopClock::now();
   std::vector<float> mosaic(static_cast<size_t>(width) * height);
+  DevelopDuration allocationTime = DevelopClock::now() - allocationStarted;
   uint64_t clippedCount = 0;
+  SampledTiming normalizationTiming;
+  SampledTiming whiteBalanceTiming;
+  const auto rawPreparationStarted = DevelopClock::now();
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       const size_t index = static_cast<size_t>(y) * width + x;
-      const float normalized = clamp01((static_cast<float>(raw[index]) - blackLevel) /
-                                       normalizationRange);
-      const int channel = rawcamera::cfaPatternIndex(x, y, cfaIndex);
-      const float gain = channel == 0 ? gainR
-          : channel == 2 ? gainB
-          : (y % 2 == 0 ? gainGe : gainGo);
-      const float scaled = normalized * gain;
-      if (scaled > 1.0f) {
-        ++clippedCount;
+      const auto preparePixel = [&](auto measure) {
+        PixelTimer<decltype(measure)::value> timer;
+        const float normalized = clamp01((static_cast<float>(raw[index]) - blackLevel) /
+                                         normalizationRange);
+        timer.finishStage(normalizationTiming, normalized);
+        const int channel = rawcamera::cfaPatternIndex(x, y, cfaIndex);
+        const float gain = channel == 0 ? gainR
+            : channel == 2 ? gainB
+            : (y % 2 == 0 ? gainGe : gainGo);
+        const float scaled = normalized * gain;
+        if (scaled > 1.0f) {
+          ++clippedCount;
+        }
+        mosaic[index] = std::min(scaled, 1.0f);
+        timer.finishStage(whiteBalanceTiming, mosaic[index]);
+      };
+      if (samplePixelTiming(index)) {
+        preparePixel(std::true_type{});
+      } else {
+        preparePixel(std::false_type{});
       }
-      mosaic[index] = std::min(scaled, 1.0f);
     }
   }
+  const auto rawPreparationTime = DevelopClock::now() - rawPreparationStarted;
 
+  allocationStarted = DevelopClock::now();
   std::vector<float> demosaicedRgb(static_cast<size_t>(width) * height * 3U);
+  allocationTime += DevelopClock::now() - allocationStarted;
+  const auto demosaicStarted = DevelopClock::now();
   rawcamera::demosaic_rcd(
       mosaic.data(), width, height, cfaIndex, demosaicedRgb.data(), width * 3);
+  const auto demosaicTime = DevelopClock::now() - demosaicStarted;
 
   const size_t pixelCount = static_cast<size_t>(width) * height;
   double luminanceSum = 0.0;
   std::vector<float> luminanceHistogram;
+  allocationStarted = DevelopClock::now();
   luminanceHistogram.reserve(pixelCount);
+  allocationTime += DevelopClock::now() - allocationStarted;
+  SampledTiming statisticsColorTiming;
+  const auto luminanceStarted = DevelopClock::now();
   for (size_t index = 0; index < pixelCount; ++index) {
     const size_t rgbIndex = index * 3U;
-    const auto matrixRgb = applyColorTransform(
-        {demosaicedRgb[rgbIndex], demosaicedRgb[rgbIndex + 1], demosaicedRgb[rgbIndex + 2]},
-        matrix);
+    const std::array<float, 3> demosaiced = {
+        demosaicedRgb[rgbIndex], demosaicedRgb[rgbIndex + 1], demosaicedRgb[rgbIndex + 2]};
+    const auto transformPixel = [&](auto measure) {
+      PixelTimer<decltype(measure)::value> timer;
+      const auto matrixRgb = applyColorTransform(demosaiced, matrix);
+      timer.finishStage(statisticsColorTiming, matrixRgb);
+      return matrixRgb;
+    };
+    const auto matrixRgb = samplePixelTiming(index)
+        ? transformPixel(std::true_type{}) : transformPixel(std::false_type{});
     const float luma = luminance({
         std::max(0.0f, matrixRgb[0]),
         std::max(0.0f, matrixRgb[1]),
@@ -404,10 +540,14 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     luminanceSum += luma;
   }
   const float meanLuminance = static_cast<float>(luminanceSum / pixelCount);
+  const auto globalGainStarted = DevelopClock::now();
+  const auto luminanceTime = globalGainStarted - luminanceStarted;
   float medianLuminance = 0.0f;
   if (!luminanceHistogram.empty()) {
     constexpr int kHistogramBins = 4096;
+    allocationStarted = DevelopClock::now();
     std::vector<uint32_t> histogram(static_cast<size_t>(kHistogramBins), 0U);
+    allocationTime += DevelopClock::now() - allocationStarted;
     const size_t sampleStride = 4U;
     size_t sampledCount = 0U;
     for (size_t index = 0; index < luminanceHistogram.size(); index += sampleStride) {
@@ -439,11 +579,17 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     env->GetFloatArrayRegion(sharedToneParameters, 0, kToneParameterCount, toneParameters.data());
     if (env->ExceptionCheck()) return nullptr;
     globalGain = toneParameters[0];
-  } else {
-    const auto grid = computeLocalToneGrid(luminanceHistogram, width, height);
+  }
+  const auto localGainStarted = DevelopClock::now();
+  const auto globalGainTime = localGainStarted - globalGainStarted;
+  if (!reuseToneParameters) {
+    const auto grid = computeLocalToneGrid(luminanceHistogram, width, height, allocationTime);
     std::copy(grid.begin(), grid.end(), toneParameters.begin() + 2);
   }
-  const auto localToneMap = interpolateLocalToneMap(toneParameters.data() + 2, width, height);
+  const auto localToneMap = interpolateLocalToneMap(
+      toneParameters.data() + 2, width, height, allocationTime);
+  const auto localStatsStarted = DevelopClock::now();
+  const auto localGainTime = localStatsStarted - localGainStarted;
   float localToneMin = 1.0f;
   float localToneMax = 1.0f;
   float localToneMean = 1.0f;
@@ -456,6 +602,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     }
     localToneMean = static_cast<float>(localToneSum / static_cast<double>(localToneMap.size()));
   }
+  const auto localStatsTime = DevelopClock::now() - localStatsStarted;
   __android_log_print(
       ANDROID_LOG_DEBUG,
       "DEVELOP",
@@ -464,12 +611,15 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       localToneMax,
       localToneMean);
 
+  const auto shoulderStarted = DevelopClock::now();
   float shoulderW = 1.0f;
   if (!luminanceHistogram.empty()) {
     const float maxLuminance = *std::max_element(luminanceHistogram.begin(), luminanceHistogram.end());
     if (maxLuminance > 0.0f) {
       const int bins = 4096;
+      allocationStarted = DevelopClock::now();
       std::vector<uint32_t> histogram(static_cast<size_t>(bins) + 1U, 0U);
+      allocationTime += DevelopClock::now() - allocationStarted;
       for (float value : luminanceHistogram) {
         const int bin = std::min(
             bins,
@@ -497,14 +647,21 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     env->SetFloatArrayRegion(sharedToneParameters, 0, kToneParameterCount, toneParameters.data());
     if (env->ExceptionCheck()) return nullptr;
   }
+  const auto shoulderTime = DevelopClock::now() - shoulderStarted;
 
+  allocationStarted = DevelopClock::now();
   std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4U, 0);
+  allocationTime += DevelopClock::now() - allocationStarted;
   const int workers = std::max(1, std::min(4, static_cast<int>(std::thread::hardware_concurrency())));
   const int bandHeight = std::max(1, (height + workers - 1) / workers);
+  allocationStarted = DevelopClock::now();
   std::vector<std::thread> threads;
   std::vector<std::array<double, 15>> bandSums(static_cast<size_t>(workers));
+  std::vector<DevelopBandTimings> bandTimings(static_cast<size_t>(workers));
   threads.reserve(static_cast<size_t>(workers));
+  allocationTime += DevelopClock::now() - allocationStarted;
 
+  const auto renderStarted = DevelopClock::now();
   for (int band = 0; band < workers; ++band) {
     const int yStart = band * bandHeight;
     const int yEnd = std::min(height, yStart + bandHeight);
@@ -519,11 +676,17 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
         yStart,
         yEnd,
         rgba.data(),
-        &bandSums[static_cast<size_t>(band)]});
+        &bandSums[static_cast<size_t>(band)],
+        &bandTimings[static_cast<size_t>(band)]});
   }
 
   for (auto& thread : threads) {
     thread.join();
+  }
+  const auto renderTime = DevelopClock::now() - renderStarted;
+  DevelopBandTimings renderTimings;
+  for (const auto& timings : bandTimings) {
+    renderTimings.merge(timings);
   }
 
   std::array<double, 15> sums = {};
@@ -561,11 +724,42 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       sums[13] / pixelCountDouble,
       sums[14] / pixelCountDouble);
 
+  allocationStarted = DevelopClock::now();
   jbyteArray result = env->NewByteArray(static_cast<jsize>(rgba.size()));
+  allocationTime += DevelopClock::now() - allocationStarted;
   if (result == nullptr) {
     return nullptr;
   }
+  const auto jniCopyStarted = DevelopClock::now();
   env->SetByteArrayRegion(result, 0, static_cast<jsize>(rgba.size()),
                           reinterpret_cast<const jbyte*>(rgba.data()));
+  const auto jniCopyTime = DevelopClock::now() - jniCopyStarted;
+  __android_log_print(
+      ANDROID_LOG_DEBUG, "RAW_TIMING",
+      "develop_passes width=%d height=%d reuse_tone=%d workers=%zu "
+      "allocation_excluding_rcd_ms=%.3f raw_preparation_ms=%.3f demosaic_rcd_ms=%.3f "
+      "luminance_pass_ms=%.3f global_gain_ms=%.3f local_gain_ms=%.3f local_gain_stats_ms=%.3f "
+      "shoulder_setup_ms=%.3f render_ms=%.3f jni_copy_ms=%.3f",
+      width, height, static_cast<int>(reuseToneParameters), threads.size(),
+      milliseconds(allocationTime), milliseconds(rawPreparationTime), milliseconds(demosaicTime),
+      milliseconds(luminanceTime), milliseconds(globalGainTime), milliseconds(localGainTime),
+      milliseconds(localStatsTime), milliseconds(shoulderTime), milliseconds(renderTime),
+      milliseconds(jniCopyTime));
+  __android_log_print(
+      ANDROID_LOG_DEBUG, "RAW_TIMING",
+      "develop_sampled_work reuse_tone=%d pixels=%zu samples_per_pass=%zu "
+      "normalization_est_ms=%.3f white_balance_est_ms=%.3f "
+      "color_transform_stats_est_ms=%.3f color_transform_render_est_ms=%.3f "
+      "tone_preparation_est_ms=%.3f srgb_gamma_est_ms=%.3f tone_curve_est_ms=%.3f "
+      "quantize_8bit_est_ms=%.3f",
+      static_cast<int>(reuseToneParameters), pixelCount, normalizationTiming.samples,
+      normalizationTiming.estimatedMilliseconds(pixelCount),
+      whiteBalanceTiming.estimatedMilliseconds(pixelCount),
+      statisticsColorTiming.estimatedMilliseconds(pixelCount),
+      renderTimings.colorTransform.estimatedMilliseconds(pixelCount),
+      renderTimings.tonePreparation.estimatedMilliseconds(pixelCount),
+      renderTimings.gamma.estimatedMilliseconds(pixelCount),
+      renderTimings.toneCurve.estimatedMilliseconds(pixelCount),
+      renderTimings.quantize.estimatedMilliseconds(pixelCount));
   return result;
 }

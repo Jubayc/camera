@@ -1,5 +1,8 @@
 #include "demosaic_common.h"
 
+#include <android/log.h>
+
+#include <chrono>
 #include <utility>
 
 namespace rawcamera {
@@ -239,12 +242,15 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
   }
 
   const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+  using Clock = std::chrono::steady_clock;
+  const auto allocationStarted = Clock::now();
   std::vector<float> mosaic(raw, raw + count);
   std::vector<float> red(count, 0.0f);
   std::vector<float> green(count, 0.0f);
   std::vector<float> blue(count, 0.0f);
   std::vector<float> preferences(count, 0.5f);
 
+  const auto preferencesStarted = Clock::now();
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       const size_t index = pixelIndex(x, y, width);
@@ -258,14 +264,19 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
     }
   }
 
+  const auto greenStarted = Clock::now();
   interpolateGreenAtColorSites(mosaic, preferences, width, height, cfaPattern, green);
+  const auto copiesStarted = Clock::now();
   std::vector<float> outputRed = red;
   std::vector<float> outputBlue = blue;
+  const auto oppositeColorsStarted = Clock::now();
   interpolateOppositeColors(red, blue, green, width, height, cfaPattern,
                             outputRed, outputBlue);
+  const auto colorsAtGreenStarted = Clock::now();
   interpolateColorsAtGreenSites(green, width, height, cfaPattern, 0, outputRed);
   interpolateColorsAtGreenSites(green, width, height, cfaPattern, 2, outputBlue);
 
+  const auto rgbPackStarted = Clock::now();
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       const size_t source = pixelIndex(x, y, width);
@@ -276,6 +287,24 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
       rgb[destination + 2] = outputBlue[source];
     }
   }
+  const auto rgbPackFinished = Clock::now();
+  const auto milliseconds = [](Clock::duration elapsed) {
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+  };
+  __android_log_print(
+      ANDROID_LOG_DEBUG, "RAW_TIMING",
+      "demosaic_rcd_passes width=%d height=%d "
+      "initial_allocation_and_copy_ms=%.3f output_allocation_and_copy_ms=%.3f "
+      "preferences_ms=%.3f interpolate_green_ms=%.3f interpolate_opposite_colors_ms=%.3f "
+      "interpolate_colors_at_green_ms=%.3f pack_rgb_ms=%.3f",
+      width, height,
+      milliseconds(preferencesStarted - allocationStarted),
+      milliseconds(oppositeColorsStarted - copiesStarted),
+      milliseconds(greenStarted - preferencesStarted),
+      milliseconds(copiesStarted - greenStarted),
+      milliseconds(colorsAtGreenStarted - oppositeColorsStarted),
+      milliseconds(rgbPackStarted - colorsAtGreenStarted),
+      milliseconds(rgbPackFinished - rgbPackStarted));
 }
 
 }  // namespace rawcamera
