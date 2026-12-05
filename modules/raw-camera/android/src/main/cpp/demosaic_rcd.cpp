@@ -2,7 +2,9 @@
 
 #include <android/log.h>
 
+#include <array>
 #include <chrono>
+#include <thread>
 #include <utility>
 
 namespace rawcamera {
@@ -10,6 +12,42 @@ namespace {
 
 // Independent implementation of the ratio-corrected Bayer interpolation stages.
 constexpr float kEpsilon = 1.0e-6f;
+constexpr int kMaxWorkers = 4;
+constexpr int kMinRowsPerWorker = 64;
+
+template <typename ProcessBand>
+void forEachRowBand(int yStart, int yEnd, int maxWorkers, const ProcessBand& processBand) {
+  const int rowCount = yEnd - yStart;
+  const int workers = std::min(maxWorkers, std::max(1, rowCount / kMinRowsPerWorker));
+  if (workers == 1) {
+    processBand(yStart, yEnd);
+    return;
+  }
+
+  const int rowsPerWorker = rowCount / workers;
+  const int extraRows = rowCount % workers;
+  const auto runBand = [&](int band) {
+    const int first = yStart + band * rowsPerWorker + std::min(band, extraRows);
+    const int last = first + rowsPerWorker + (band < extraRows ? 1 : 0);
+    processBand(first, last);
+  };
+
+  std::array<std::thread, kMaxWorkers - 1> threads;
+  int nextBand = 0;
+  try {
+    for (; nextBand < workers - 1; ++nextBand) {
+      threads[nextBand] = std::thread(runBand, nextBand);
+    }
+  } catch (...) {
+    // Finish unstarted bands on the caller if thread creation fails.
+  }
+  for (; nextBand < workers; ++nextBand) {
+    runBand(nextBand);
+  }
+  for (auto& thread : threads) {
+    if (thread.joinable()) thread.join();
+  }
+}
 
 size_t pixelIndex(int x, int y, int width) {
   return static_cast<size_t>(y) * static_cast<size_t>(width) +
@@ -92,8 +130,9 @@ float weightedEstimate(float first, float second,
 void interpolateGreenAtColorSites(const std::vector<float>& raw,
                                   const std::vector<float>& preferences,
                                   int width, int height, int cfaPattern,
+                                  int yStart, int yEnd,
                                   std::vector<float>& green) {
-  for (int y = 0; y < height; ++y) {
+  for (int y = yStart; y < yEnd; ++y) {
     for (int x = 0; x < width; ++x) {
       if (cfaPatternIndex(x, y, cfaPattern) == 1) continue;
 
@@ -149,9 +188,10 @@ void interpolateOppositeColors(const std::vector<float>& red,
                                const std::vector<float>& blue,
                                const std::vector<float>& green,
                                int width, int height, int cfaPattern,
+                               int yStart, int yEnd,
                                std::vector<float>& outputRed,
                                std::vector<float>& outputBlue) {
-  for (int y = 0; y < height; ++y) {
+  for (int y = yStart; y < yEnd; ++y) {
     for (int x = 0; x < width; ++x) {
       const int ownChannel = cfaPatternIndex(x, y, cfaPattern);
       if (ownChannel == 1) continue;
@@ -195,9 +235,9 @@ void interpolateOppositeColors(const std::vector<float>& red,
 
 void interpolateColorsAtGreenSites(const std::vector<float>& green,
                                    int width, int height, int cfaPattern,
-                                   int targetChannel,
+                                   int targetChannel, int yStart, int yEnd,
                                    std::vector<float>& channel) {
-  for (int y = 0; y < height; ++y) {
+  for (int y = yStart; y < yEnd; ++y) {
     for (int x = 0; x < width; ++x) {
       if (cfaPatternIndex(x, y, cfaPattern) != 1) continue;
 
@@ -242,6 +282,8 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
   }
 
   const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+  const int maxWorkers = static_cast<int>(
+      std::clamp(std::thread::hardware_concurrency(), 1U, static_cast<unsigned>(kMaxWorkers)));
   using Clock = std::chrono::steady_clock;
   const auto allocationStarted = Clock::now();
   std::vector<float> mosaic(raw, raw + count);
@@ -251,42 +293,63 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
   std::vector<float> preferences(count, 0.5f);
 
   const auto preferencesStarted = Clock::now();
-  for (int y = 0; y < height; ++y) {
-    for (int x = 0; x < width; ++x) {
-      const size_t index = pixelIndex(x, y, width);
-      const float value = mosaic[index];
-      switch (cfaPatternIndex(x, y, cfaPattern)) {
-        case 0: red[index] = value; break;
-        case 1: green[index] = value; break;
-        case 2: blue[index] = value; break;
+  forEachRowBand(0, height, maxWorkers, [&](int yStart, int yEnd) {
+    for (int y = yStart; y < yEnd; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const size_t index = pixelIndex(x, y, width);
+        const float value = mosaic[index];
+        switch (cfaPatternIndex(x, y, cfaPattern)) {
+          case 0: red[index] = value; break;
+          case 1: green[index] = value; break;
+          case 2: blue[index] = value; break;
+        }
+        preferences[index] = horizontalPreference(mosaic, width, height, x, y);
       }
-      preferences[index] = horizontalPreference(mosaic, width, height, x, y);
     }
-  }
+  });
 
   const auto greenStarted = Clock::now();
-  interpolateGreenAtColorSites(mosaic, preferences, width, height, cfaPattern, green);
+  forEachRowBand(0, height, maxWorkers, [&](int yStart, int yEnd) {
+    interpolateGreenAtColorSites(mosaic, preferences, width, height, cfaPattern,
+                                 yStart, yEnd, green);
+  });
   const auto copiesStarted = Clock::now();
   std::vector<float> outputRed = red;
   std::vector<float> outputBlue = blue;
   const auto oppositeColorsStarted = Clock::now();
-  interpolateOppositeColors(red, blue, green, width, height, cfaPattern,
-                            outputRed, outputBlue);
+  forEachRowBand(0, height, maxWorkers, [&](int yStart, int yEnd) {
+    interpolateOppositeColors(red, blue, green, width, height, cfaPattern,
+                              yStart, yEnd, outputRed, outputBlue);
+  });
   const auto colorsAtGreenStarted = Clock::now();
-  interpolateColorsAtGreenSites(green, width, height, cfaPattern, 0, outputRed);
-  interpolateColorsAtGreenSites(green, width, height, cfaPattern, 2, outputBlue);
+  const auto colorsAtGreenBand = [&](int yStart, int yEnd) {
+    interpolateColorsAtGreenSites(green, width, height, cfaPattern, 0, yStart, yEnd, outputRed);
+    interpolateColorsAtGreenSites(green, width, height, cfaPattern, 2, yStart, yEnd, outputBlue);
+  };
+  // Odd vertical offsets can read a green site only when clamped to an edge row.
+  // Other rows must see the first row already updated and the last row still untouched.
+  // Horizontal clamping stays within a row, where the original x order is preserved.
+  colorsAtGreenBand(0, 1);
+  if (height > 2) {
+    forEachRowBand(1, height - 1, maxWorkers, colorsAtGreenBand);
+  }
+  if (height > 1) {
+    colorsAtGreenBand(height - 1, height);
+  }
 
   const auto rgbPackStarted = Clock::now();
-  for (int y = 0; y < height; ++y) {
-    for (int x = 0; x < width; ++x) {
-      const size_t source = pixelIndex(x, y, width);
-      const size_t destination = static_cast<size_t>(y) * static_cast<size_t>(stride) +
-                                 static_cast<size_t>(x) * 3U;
-      rgb[destination] = outputRed[source];
-      rgb[destination + 1] = green[source];
-      rgb[destination + 2] = outputBlue[source];
+  forEachRowBand(0, height, maxWorkers, [&](int yStart, int yEnd) {
+    for (int y = yStart; y < yEnd; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const size_t source = pixelIndex(x, y, width);
+        const size_t destination = static_cast<size_t>(y) * static_cast<size_t>(stride) +
+                                   static_cast<size_t>(x) * 3U;
+        rgb[destination] = outputRed[source];
+        rgb[destination + 1] = green[source];
+        rgb[destination + 2] = outputBlue[source];
+      }
     }
-  }
+  });
   const auto rgbPackFinished = Clock::now();
   const auto milliseconds = [](Clock::duration elapsed) {
     return std::chrono::duration<double, std::milli>(elapsed).count();
