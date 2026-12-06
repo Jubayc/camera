@@ -54,9 +54,18 @@ size_t pixelIndex(int x, int y, int width) {
          static_cast<size_t>(x);
 }
 
+int clampCfaCoordinate(int coordinate, int length) {
+  if (coordinate >= 0 && coordinate < length) return coordinate;
+  if (length == 1) return 0;
+  // Each Bayer phase repeats every two sites on both axes.
+  const int parity = coordinate & 1;
+  const int boundary = coordinate < 0 ? 0 : length - 2;
+  return boundary + ((boundary ^ parity) & 1);
+}
+
 float sample(const std::vector<float>& image, int width, int height, int x, int y) {
-  x = std::clamp(x, 0, width - 1);
-  y = std::clamp(y, 0, height - 1);
+  x = clampCfaCoordinate(x, width);
+  y = clampCfaCoordinate(y, height);
   return image[pixelIndex(x, y, width)];
 }
 
@@ -326,16 +335,8 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
     interpolateColorsAtGreenSites(green, width, height, cfaPattern, 0, yStart, yEnd, outputRed);
     interpolateColorsAtGreenSites(green, width, height, cfaPattern, 2, yStart, yEnd, outputBlue);
   };
-  // Odd vertical offsets can read a green site only when clamped to an edge row.
-  // Other rows must see the first row already updated and the last row still untouched.
-  // Horizontal clamping stays within a row, where the original x order is preserved.
-  colorsAtGreenBand(0, 1);
-  if (height > 2) {
-    forEachRowBand(1, height - 1, maxWorkers, colorsAtGreenBand);
-  }
-  if (height > 1) {
-    colorsAtGreenBand(height - 1, height);
-  }
+  // Phase-preserving reads do not depend on other green sites being written.
+  forEachRowBand(0, height, maxWorkers, colorsAtGreenBand);
 
   const auto rgbPackStarted = Clock::now();
   forEachRowBand(0, height, maxWorkers, [&](int yStart, int yEnd) {

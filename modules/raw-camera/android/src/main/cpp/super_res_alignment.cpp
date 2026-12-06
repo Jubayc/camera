@@ -242,28 +242,55 @@ MatchQuality refine(const Image& ref, const Image& src, int cx, int cy, Motion& 
 
 int center(int tile, int size) { return std::min(tile * kStep + kStep / 2, size - 1); }
 
-Motion globalMatch(const Image& ref, const Image& src, Motion seed, int radius) {
-  int px = static_cast<int>(seed.dx), py = static_cast<int>(seed.dy);
-  // All candidate translations see the same samples. Truncation limits the
-  // influence of foreground motion and disocclusions on the global seed.
-  int marginX = std::abs(px) + radius, marginY = std::abs(py) + radius;
-  if (2 * marginX >= ref.width - 3 || 2 * marginY >= ref.height - 3) return seed;
-  int step = std::max(1, std::min(ref.width, ref.height) / 40);
-  float lowest = kInfinity;
-  Motion best = seed;
-  for (int dy = py - radius; dy <= py + radius; ++dy) {
-    for (int dx = px - radius; dx <= px + radius; ++dx) {
-      float error = 0;
-      for (int y = marginY; y < ref.height - marginY; y += step)
-        for (int x = marginX; x < ref.width - marginX; x += step)
-          error += std::min(0.06f, std::abs(ref.at(x, y) - src.at(x + dx, y + dy)));
-      if (error < lowest || (error == lowest &&
-          std::abs(dx - px) + std::abs(dy - py) < std::abs(best.dx - px) + std::abs(best.dy - py))) {
-        lowest = error;
-        best.dx = static_cast<float>(dx);
-        best.dy = static_cast<float>(dy);
+struct GlobalCandidate {
+  int dx, dy;
+  float error;
+};
+
+std::vector<GlobalCandidate> globalMatches(const Image& ref, const Image& src,
+                                           const std::vector<GlobalCandidate>& previous) {
+  constexpr size_t kHypotheses = 4;
+  constexpr float kOutlierCost = 0.06f;
+  const int radius = previous.empty() ? 4 : 2;
+  const int marginX = std::min(radius, ref.width / 8);
+  const int marginY = std::min(radius, ref.height / 8);
+  const int step = std::max(1, std::min(ref.width, ref.height) / 40);
+  std::vector<GlobalCandidate> candidates;
+  auto search = [&](int px, int py) {
+    for (int dy = py - radius; dy <= py + radius; ++dy) {
+      for (int dx = px - radius; dx <= px + radius; ++dx) {
+        const auto duplicate = [&](const GlobalCandidate& c) { return dx == c.dx && dy == c.dy; };
+        if (std::any_of(candidates.begin(), candidates.end(), duplicate)) continue;
+        // Score every translation over the same grid. Out-of-frame samples
+        // carry the capped cost instead of making reduced overlap look better.
+        float error = 0;
+        for (int y = marginY; y < ref.height - marginY; y += step) {
+          for (int x = marginX; x < ref.width - marginX; x += step) {
+            const int sx = x + dx, sy = y + dy;
+            error += sx < 0 || sx >= src.width || sy < 0 || sy >= src.height
+                ? kOutlierCost : std::min(kOutlierCost, std::abs(ref.at(x, y) - src.at(sx, sy)));
+          }
+        }
+        candidates.push_back({dx, dy, error});
       }
     }
+  };
+  // Keep a fresh small-displacement search at every scale. A coarse false
+  // match cannot remove it from consideration at finer scales.
+  search(0, 0);
+  for (const auto& candidate : previous) search(2 * candidate.dx, 2 * candidate.dy);
+  std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+    if (a.error != b.error) return a.error < b.error;
+    return std::abs(a.dx) + std::abs(a.dy) < std::abs(b.dx) + std::abs(b.dy);
+  });
+
+  std::vector<GlobalCandidate> best;
+  for (const auto& candidate : candidates) {
+    const auto sameBasin = [&](const GlobalCandidate& kept) {
+      return std::abs(kept.dx - candidate.dx) <= 1 && std::abs(kept.dy - candidate.dy) <= 1;
+    };
+    if (std::none_of(best.begin(), best.end(), sameBasin)) best.push_back(candidate);
+    if (best.size() == kHypotheses) break;
   }
   return best;
 }
@@ -271,12 +298,12 @@ Motion globalMatch(const Image& ref, const Image& src, Motion seed, int radius) 
 Field direction(const std::vector<Image>& r, const std::vector<Image>& s, GuideNoise noise) {
   Field field{};
   std::vector<MatchQuality> quality;
-  Motion seed{0, 0, 1};
+  std::vector<GlobalCandidate> hypotheses;
   for (int l = static_cast<int>(r.size()) - 1; l >= 0; --l) {
     const Image& ref = r[l];
-    seed.dx *= 2;
-    seed.dy *= 2;
-    seed = globalMatch(ref, s[l], seed, field.tiles.empty() ? 4 : 2);
+    hypotheses = globalMatches(ref, s[l], hypotheses);
+    const auto& best = hypotheses.front();
+    const Motion seed{static_cast<float>(best.dx), static_cast<float>(best.dy), 1.0f};
     Field next{(ref.width + kStep - 1) / kStep, (ref.height + kStep - 1) / kStep, kStep, {}};
     next.tiles.resize(static_cast<size_t>(next.columns) * next.rows);
     if (l == 0) quality.resize(next.tiles.size());
