@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include "burst_buffers.h"
+#include "raw_quality.h"
 
 #include <android/log.h>
 
@@ -15,6 +16,51 @@
 namespace {
 
 using rawcamera::sr::Frame;
+namespace quality = rawcamera::quality;
+
+const char* rawNoise(JNIEnv* env, jdoubleArray profile, const Frame& frame,
+                     rawcamera::sr::Calibration& calibration) {
+  if (profile && env->GetArrayLength(profile) == 8) {
+    std::array<double, 8> values{};
+    env->GetDoubleArrayRegion(profile, 0, 8, values.data());
+    bool valid = !env->ExceptionCheck();
+    for (int site = 0; site < 4; ++site) {
+      const int channel = calibration.gainIndex(site % 2, site / 2);
+      const float shot = static_cast<float>(values[2 * site]);
+      const float read = static_cast<float>(values[2 * site + 1]);
+      valid &= std::isfinite(shot) && std::isfinite(read) && shot >= 0 && read >= 0 &&
+               (shot > 0 || read > 0);
+      calibration.shot[channel] = shot;
+      calibration.read[channel] = read;
+    }
+    if (valid) return "camera2";
+  }
+  if (rawcamera::sr::estimateNoise(frame, calibration)) return "estimated";
+  calibration.shot.fill(0);
+  calibration.read.fill(0);
+  return "unavailable_uncorrected";
+}
+
+void reportRawQuality(JNIEnv* env, const quality::Context& context, const Frame& frame,
+                      int index, int cfa, float black, float white, jdoubleArray profile) {
+  const auto start = quality::Clock::now();
+  rawcamera::sr::Calibration calibration{cfa, black, white, {1, 1, 1, 1}, {}, {}};
+  const char* noise = rawNoise(env, profile, frame, calibration);
+  const auto details = quality::measure<1>(frame.width, frame.height, cfa, [&](int x, int y) {
+    const uint16_t code = frame.at(x, y);
+    const double signal = calibration.normalized(code);
+    const int channel = calibration.gainIndex(x, y);
+    const double variance = calibration.shot[channel] * signal + calibration.read[channel];
+    return std::array{quality::Sample{signal, variance, code >= white, code <= black}};
+  });
+  quality::report(context, "raw_green", details[0], index, noise);
+  quality::reportBayerBounds(context, "raw_bayer_bounds", index, frame.width, frame.height,
+      [&](int x, int y) {
+        const uint16_t code = frame.at(x, y);
+        return quality::Sample{static_cast<double>(code), 0, code >= white, code <= black};
+      });
+  quality::overhead(context, "raw_green_diagnostics", start, index);
+}
 
 struct GrayImage {
   int width;
@@ -257,7 +303,12 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
     jint width,
     jint height,
     jint rowStride,
-    jint pixelStride) {
+    jint pixelStride,
+    jlong qualityBurst,
+    jint qualityCfa,
+    jfloat qualityBlack,
+    jfloat qualityWhite,
+    jobjectArray noiseProfiles) {
   if (inputBuffers == nullptr || outputBuffer == nullptr ||
       width < 2 || height < 2 || rowStride <= 0 || pixelStride < 2) {
     return -1;
@@ -274,6 +325,25 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
     const jlong requiredOutput = static_cast<jlong>(width) * height * 2;
     if (output == nullptr || outputCapacity < requiredOutput) return -5;
 
+    const bool reportQuality = qualityBurst && qualityCfa >= 0 && qualityCfa <= 3 &&
+                               std::isfinite(qualityBlack) && qualityWhite > qualityBlack &&
+                               std::isfinite(qualityWhite);
+    if (reportQuality) {
+      const jsize profileCount = noiseProfiles ? env->GetArrayLength(noiseProfiles) : 0;
+      for (jsize i = 0; i < frameCount; ++i) {
+        auto profile = i < profileCount
+            ? static_cast<jdoubleArray>(env->GetObjectArrayElement(noiseProfiles, i)) : nullptr;
+        if (env->ExceptionCheck()) return -6;
+        reportRawQuality(env, {qualityBurst}, planes[i], i, qualityCfa, qualityBlack, qualityWhite, profile);
+        if (profile) env->DeleteLocalRef(profile);
+        if (env->ExceptionCheck()) return -6;
+      }
+    } else if (qualityBurst) {
+      __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+          "burst=%lld stage=raw_green status=unavailable cfa=%d black=%.4f white=%.4f",
+          quality::id(qualityBurst), qualityCfa, qualityBlack, qualityWhite);
+    }
+
     std::vector<std::vector<GrayImage>> pyramids;
     pyramids.reserve(frameCount);
     for (const Frame& plane : planes) {
@@ -283,7 +353,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
     int referenceIndex = 0;
     if (frameCount == 8) {
       const auto start = std::chrono::steady_clock::now();
-      referenceIndex = rawcamera::sr::selectReference(planes);
+      referenceIndex = rawcamera::sr::selectReference(planes, qualityBurst);
       __android_log_print(ANDROID_LOG_DEBUG, "RAW_TIMING", "sr_reference=%d selection_ms=%.3f",
           referenceIndex, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     } else {
@@ -294,6 +364,13 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
           bestSharpness = score;
           referenceIndex = i;
         }
+      }
+      if (qualityBurst) {
+        const auto diagnosticsStarted = quality::Clock::now();
+        __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+            "burst=%lld stage=reference reference=%d score=%.6f method=legacy_laplacian",
+            quality::id(qualityBurst), referenceIndex, bestSharpness);
+        quality::overhead({qualityBurst}, "reference_logging", diagnosticsStarted);
       }
     }
 
@@ -360,6 +437,10 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
       }
     }
 
+    if (reportQuality) {
+      reportRawQuality(env, {qualityBurst, "FUSED_RAW"}, {output, width, height, width * 2, 2},
+                       -1, qualityCfa, qualityBlack, qualityWhite, nullptr);
+    }
     const float referenceNoise = estimateGrNoise(planes[referenceIndex]);
     const float fusedNoise = estimateGrNoise({output, width, height, width * 2, 2});
     const float fusedRatio = referenceNoise > 0.0f ? (fusedNoise / referenceNoise) : 0.0f;

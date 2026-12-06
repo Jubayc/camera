@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "RawCameraModule"
+private const val QUALITY_TAG = "RAW_QUALITY"
 
 private data class RawCaptureFrame(
   val image: Image,
@@ -50,7 +51,8 @@ private data class RawExposureTiming(
   val previewExposureMs: Double,
   val exposureFactor: Double,
   val exposureTimeNs: Long,
-  val sensitivityIso: Int
+  val sensitivityIso: Int,
+  val previewResult: TotalCaptureResult
 )
 
 class RawCameraModule : Module() {
@@ -86,7 +88,12 @@ class RawCameraModule : Module() {
     width: Int,
     height: Int,
     rowStride: Int,
-    pixelStride: Int
+    pixelStride: Int,
+    qualityBurst: Long,
+    qualityCfa: Int,
+    qualityBlack: Float,
+    qualityWhite: Float,
+    noiseProfiles: Array<DoubleArray?>
   ): Int
 
   private external fun nativeDevelopRaw(
@@ -107,7 +114,9 @@ class RawCameraModule : Module() {
     rowStride: Int,
     pixelStride: Int,
     referenceIndex: Int,
-    noiseProfile: DoubleArray?
+    noiseProfile: DoubleArray?,
+    qualityBurst: Long,
+    singleRaw: Boolean
   ): ByteArray?
 
   companion object {
@@ -950,6 +959,7 @@ class RawCameraModule : Module() {
           try {
             val resultMap = fuseAndSaveRawBurst(
               context = context,
+              cameraId = cameraId,
               characteristics = characteristics,
               frames = capturedFrames,
               width = rawWidth,
@@ -1016,7 +1026,8 @@ class RawCameraModule : Module() {
             previewExposureMs = previewExposureMs,
             exposureFactor = exposureFactor,
             exposureTimeNs = exposureTimeNs,
-            sensitivityIso = sensitivityIso
+            sensitivityIso = sensitivityIso,
+            previewResult = previewResult
           )
           val requests = ArrayList<CaptureRequest>(burstCount)
           repeat(burstCount) {
@@ -1194,6 +1205,7 @@ class RawCameraModule : Module() {
 
   private fun fuseAndSaveRawBurst(
     context: Context,
+    cameraId: String,
     characteristics: CameraCharacteristics,
     frames: List<RawCaptureFrame>,
     width: Int,
@@ -1208,6 +1220,75 @@ class RawCameraModule : Module() {
       it.rowStride == firstFrame.rowStride && it.pixelStride == firstFrame.pixelStride
     }) { "Les buffers RAW de la rafale ont des dispositions incompatibles" }
 
+    val timestamp = System.currentTimeMillis()
+    val captureDiagnosticsStarted = SystemClock.elapsedRealtimeNanos()
+    val sensorCfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+    val qualityCfa = when (sensorCfa) {
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> 0
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> 1
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> 2
+      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> 3
+      else -> -1
+    }
+    val cfaPattern = listOf("RGGB", "GRBG", "GBRG", "BGGR").getOrElse(qualityCfa) { "RGGB" }
+    val sensorBlackPattern = readBlackLevelPattern(characteristics)
+    val sensorInfoWhiteLevel = readSensorInfoWhiteLevel(characteristics)
+    val qualityWhite = if (sensorInfoWhiteLevel > 0) sensorInfoWhiteLevel else Float.NaN
+    val qualityBlack = if (characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN) != null) {
+      sensorBlackPattern.average().toFloat()
+    } else {
+      Float.NaN
+    }
+    val previewResult = exposureTiming.previewResult
+    Log.d(
+      QUALITY_TAG,
+      "burst=$timestamp stage=capture_summary camera_id=$cameraId frames=${frames.size} " +
+        "width=$width height=$height cfa=${if (qualityCfa >= 0) cfaPattern else "unknown"} " +
+        "black_pattern=${sensorBlackPattern.joinToString(",")} diagnostic_black=$qualityBlack " +
+        "white=$qualityWhite preview_ms=${exposureTiming.previewExposureMs} " +
+        "requested_exposure_ns=${exposureTiming.exposureTimeNs} requested_iso=${exposureTiming.sensitivityIso} " +
+        "preview_frame=${previewResult.frameNumber} preview_af=${previewResult.get(CaptureResult.CONTROL_AF_STATE)} " +
+        "preview_lens_state=${previewResult.get(CaptureResult.LENS_STATE)} " +
+        "preview_focus_distance=${previewResult.get(CaptureResult.LENS_FOCUS_DISTANCE)} " +
+        "min_focus=${characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)} " +
+        "focus_calibration=${characteristics.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)}"
+    )
+    val noiseProfiles = Array(frames.size) { index ->
+      val frame = frames[index]
+      val result = frame.result
+      val profile = result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { coefficients ->
+        // JNI consumes (S, O) pairs in Camera2 CFA order.
+        DoubleArray(coefficients.size * 2) { entry ->
+          val pair = coefficients[entry / 2]
+          if (entry % 2 == 0) pair.first else pair.second
+        }
+      }
+      Log.d(
+        QUALITY_TAG,
+        "burst=$timestamp stage=capture frame=$index camera_frame=${result.frameNumber} " +
+          "sensor_timestamp_ns=${result.get(CaptureResult.SENSOR_TIMESTAMP)} " +
+          "width=${frame.image.width} height=${frame.image.height} " +
+          "row_stride=${frame.rowStride} pixel_stride=${frame.pixelStride} " +
+          "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
+          "exposure_ns=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} " +
+          "frame_duration_ns=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} " +
+          "rolling_shutter_ns=${result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)} " +
+          "af_mode=${result.get(CaptureResult.CONTROL_AF_MODE)} af_state=${result.get(CaptureResult.CONTROL_AF_STATE)} " +
+          "af_regions=${result.get(CaptureResult.CONTROL_AF_REGIONS)?.joinToString(",")} " +
+          "ae_mode=${result.get(CaptureResult.CONTROL_AE_MODE)} ae_state=${result.get(CaptureResult.CONTROL_AE_STATE)} " +
+          "color_gains=${result.get(CaptureResult.COLOR_CORRECTION_GAINS)} " +
+          "focus_distance=${result.get(CaptureResult.LENS_FOCUS_DISTANCE)} " +
+          "lens_state=${result.get(CaptureResult.LENS_STATE)} focal_length=${result.get(CaptureResult.LENS_FOCAL_LENGTH)} " +
+          "aperture=${result.get(CaptureResult.LENS_APERTURE)} ois=${result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)} " +
+          "black_dynamic=${result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.joinToString(",")} " +
+          "white_dynamic=${result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)} " +
+          "noise_profile=${profile?.joinToString(",")}"
+      )
+      profile
+    }
+    val captureDiagnosticsMs = (SystemClock.elapsedRealtimeNanos() - captureDiagnosticsStarted) / 1_000_000.0
+    Log.d(QUALITY_TAG, "burst=$timestamp stage=capture_diagnostics overhead_ms=$captureDiagnosticsMs")
+
     val outputSize = Math.multiplyExact(Math.multiplyExact(width, height), 2)
     val outputBuffer = ByteBuffer.allocateDirect(outputSize).order(ByteOrder.nativeOrder())
     val inputBuffers = Array(frames.size) { frames[it].pixels.duplicate() }
@@ -1218,7 +1299,12 @@ class RawCameraModule : Module() {
       width,
       height,
       firstFrame.rowStride,
-      firstFrame.pixelStride
+      firstFrame.pixelStride,
+      timestamp,
+      qualityCfa,
+      qualityBlack,
+      qualityWhite,
+      noiseProfiles
     )
     val fusionTimeMs = SystemClock.elapsedRealtime() - startedAt
     Log.d("RAW_TIMING", "fusion_cpp_ms=$fusionTimeMs")
@@ -1227,7 +1313,6 @@ class RawCameraModule : Module() {
     }
 
     val reference = frames[referenceIndex]
-    val timestamp = System.currentTimeMillis()
     val fusedFileName = "RAW_${timestamp}_fused.dng"
     val resolver = context.contentResolver
     val insertedUris = mutableListOf<Uri>()
@@ -1274,16 +1359,6 @@ class RawCameraModule : Module() {
     }
     Log.d("RAW_TIMING", "dng_write_ms=${SystemClock.elapsedRealtime() - dngWriteStartedAt}")
 
-    val cfaPattern = when (
-      characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-        ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
-    ) {
-      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> "RGGB"
-      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> "BGGR"
-      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> "GRBG"
-      CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> "GBRG"
-      else -> "RGGB"
-    }
     val colorCalibration = resolveColorCalibration(reference.result)
     val gains = colorCalibration.gains
     val colorMatrix = colorCalibration.matrix
@@ -1294,8 +1369,6 @@ class RawCameraModule : Module() {
         "a_times_t_ms=${exposureTiming.exposureTimeNs / 1_000_000.0} " +
         "iso=${exposureTiming.sensitivityIso} raw_buffer_max=${rawMinMax.second}"
     )
-    val sensorBlackPattern = readBlackLevelPattern(characteristics)
-    val sensorInfoWhiteLevel = readSensorInfoWhiteLevel(characteristics)
     val sensorDynamicBlackLevel = readDynamicBlackLevel(reference.result)
     val sensorDynamicWhiteLevel = readDynamicWhiteLevel(reference.result)
     val effectiveBlackLevel = resolveEffectiveBlackLevel(
@@ -1345,17 +1418,6 @@ class RawCameraModule : Module() {
       reuseToneParameters: Boolean,
       superRes: Boolean = false
     ): Uri {
-      val noiseProfile = if (superRes) {
-        reference.result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { profile ->
-          // JNI consumes (S, O) pairs in Camera2 CFA order.
-          DoubleArray(profile.size * 2) { index ->
-            val pair = profile[index / 2]
-            if (index % 2 == 0) pair.first else pair.second
-          }
-        }
-      } else {
-        null
-      }
       val developStartedAt = SystemClock.elapsedRealtime()
       val rgbaBytes = nativeDevelopRaw(
         rawBuffer = rawBuffer,
@@ -1375,7 +1437,9 @@ class RawCameraModule : Module() {
         rowStride = firstFrame.rowStride,
         pixelStride = firstFrame.pixelStride,
         referenceIndex = referenceIndex,
-        noiseProfile = noiseProfile
+        noiseProfile = if (superRes) noiseProfiles[referenceIndex] else null,
+        qualityBurst = timestamp,
+        singleRaw = variant == "SINGLE_RAW"
       ) ?: throw IllegalStateException("nativeDevelopRaw a retourné null pour ${width}x${height}")
       val nativeDevelopMs = SystemClock.elapsedRealtime() - developStartedAt
       val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

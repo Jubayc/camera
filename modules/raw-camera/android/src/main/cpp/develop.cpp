@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include "demosaic_common.h"
 #include "burst_buffers.h"
+#include "raw_quality.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 
 namespace {
 
+namespace quality = rawcamera::quality;
 using DevelopClock = std::chrono::steady_clock;
 using DevelopDuration = DevelopClock::duration;
 
@@ -326,10 +328,48 @@ struct DevelopBandTask {
   DevelopBandTimings* timings;
 };
 
+struct TonePreparation {
+  std::array<float, 3> gained, highlighted, saturated;
+};
+
+static TonePreparation prepareTone(const std::array<float, 3>& matrixRgb,
+                                   float globalGain, float localGain, float shoulderEnd) {
+  const std::array<float, 3> gained = {
+      std::max(0.0f, matrixRgb[0]) * globalGain * localGain,
+      std::max(0.0f, matrixRgb[1]) * globalGain * localGain,
+      std::max(0.0f, matrixRgb[2]) * globalGain * localGain};
+  const float gainedLuminance = luminance(gained);
+  const float shoulderLuminance = shoulderCompress(gainedLuminance, 0.8f, shoulderEnd);
+  const float highlightFactor =
+      gainedLuminance > 1.0e-6f ? shoulderLuminance / gainedLuminance : 0.0f;
+  std::array<float, 3> highlighted = {
+      gained[0] * highlightFactor, gained[1] * highlightFactor, gained[2] * highlightFactor};
+  const float highlightedLuminance = luminance(highlighted);
+  if (std::max({highlighted[0], highlighted[1], highlighted[2]}) > 1.0f) {
+    highlighted = blendToGrayAtSameLuminance(highlighted, highlightedLuminance);
+  }
+  const float saturationLuminance = luminance(highlighted);
+  return {gained, highlighted, {
+      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[0] - saturationLuminance)),
+      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[1] - saturationLuminance)),
+      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[2] - saturationLuminance))}};
+}
+
+static std::array<float, 3> applyGamma(const std::array<float, 3>& linear) {
+  return {srgbGamma(linear[0]), srgbGamma(linear[1]), srgbGamma(linear[2])};
+}
+
+static std::array<float, 3> applyToneCurve(const std::array<float, 3>& gamma) {
+  const float gammaLuminance = luminance(gamma);
+  const float tonedLuminance = toneCurve(clamp01(gammaLuminance));
+  const float toneFactor = gammaLuminance > 1.0e-6f ? tonedLuminance / gammaLuminance : 0.0f;
+  return {clamp01(gamma[0] * toneFactor), clamp01(gamma[1] * toneFactor),
+          clamp01(gamma[2] * toneFactor)};
+}
+
 static void processDevelopBand(const DevelopBandTask& task) {
   const int width = task.width;
   auto& sums = *task.sums;
-  constexpr float kShoulderStart = 0.8f;
   for (int y = task.yStart; y < task.yEnd; ++y) {
     for (int x = 0; x < width; ++x) {
       const size_t pixelIndex = static_cast<size_t>(y * width + x);
@@ -345,44 +385,11 @@ static void processDevelopBand(const DevelopBandTask& task) {
         const float localGain = task.localToneMap != nullptr
             ? task.localToneMap[static_cast<size_t>(y * task.width + x)]
             : 1.0f;
-        const std::array<float, 3> gained = {
-            std::max(0.0f, matrixRgb[0]) * task.globalGain * localGain,
-            std::max(0.0f, matrixRgb[1]) * task.globalGain * localGain,
-            std::max(0.0f, matrixRgb[2]) * task.globalGain * localGain};
-        const float gainedLuminance = luminance(gained);
-        const float shoulderLuminance = shoulderCompress(gainedLuminance, kShoulderStart, task.shoulderEnd);
-        const float highlightFactor =
-            gainedLuminance > 1.0e-6f ? shoulderLuminance / gainedLuminance : 0.0f;
-        std::array<float, 3> highlighted = {
-            gained[0] * highlightFactor,
-            gained[1] * highlightFactor,
-            gained[2] * highlightFactor};
-        const float highlightedLuminance = luminance(highlighted);
-        if (std::max({highlighted[0], highlighted[1], highlighted[2]}) > 1.0f) {
-          highlighted = blendToGrayAtSameLuminance(highlighted, highlightedLuminance);
-        }
-        const float saturationLuminance = luminance(highlighted);
-        const std::array<float, 3> saturated = {
-            clamp01(saturationLuminance +
-                    kSaturationMultiplier * (highlighted[0] - saturationLuminance)),
-            clamp01(saturationLuminance +
-                    kSaturationMultiplier * (highlighted[1] - saturationLuminance)),
-            clamp01(saturationLuminance +
-                    kSaturationMultiplier * (highlighted[2] - saturationLuminance))};
-        timer.finishStage(task.timings->tonePreparation, saturated);
-        const std::array<float, 3> gamma = {
-            srgbGamma(saturated[0]),
-            srgbGamma(saturated[1]),
-            srgbGamma(saturated[2])};
+        const auto tone = prepareTone(matrixRgb, task.globalGain, localGain, task.shoulderEnd);
+        timer.finishStage(task.timings->tonePreparation, tone.saturated);
+        const auto gamma = applyGamma(tone.saturated);
         timer.finishStage(task.timings->gamma, gamma);
-        const float gammaLuminance = luminance(gamma);
-        const float tonedLuminance = toneCurve(clamp01(gammaLuminance));
-        const float toneFactor =
-            gammaLuminance > 1.0e-6f ? tonedLuminance / gammaLuminance : 0.0f;
-        const std::array<float, 3> toned = {
-            clamp01(gamma[0] * toneFactor),
-            clamp01(gamma[1] * toneFactor),
-            clamp01(gamma[2] * toneFactor)};
+        const auto toned = applyToneCurve(gamma);
         timer.finishStage(task.timings->toneCurve, toned);
         sums[0] += demosaiced[0];
         sums[1] += demosaiced[1];
@@ -390,12 +397,12 @@ static void processDevelopBand(const DevelopBandTask& task) {
         sums[3] += matrixRgb[0];
         sums[4] += matrixRgb[1];
         sums[5] += matrixRgb[2];
-        sums[6] += gained[0];
-        sums[7] += gained[1];
-        sums[8] += gained[2];
-        sums[9] += highlighted[0];
-        sums[10] += highlighted[1];
-        sums[11] += highlighted[2];
+        sums[6] += tone.gained[0];
+        sums[7] += tone.gained[1];
+        sums[8] += tone.gained[2];
+        sums[9] += tone.highlighted[0];
+        sums[10] += tone.highlighted[1];
+        sums[11] += tone.highlighted[2];
         sums[12] += toned[0];
         sums[13] += toned[1];
         sums[14] += toned[2];
@@ -422,9 +429,34 @@ struct RawPreparation {
   SampledTiming normalizationTiming, whiteBalanceTiming;
 };
 
+static void reportDevelopQuality(const quality::Context& context, const float* cameraRgb,
+                                 const uint8_t* rgba, int width, int height,
+                                 const std::array<float, 9>& matrix, float globalGain,
+                                 const float* localGain, float shoulder) {
+  const auto start = quality::Clock::now();
+  const auto asSample = [](const std::array<float, 3>& c) { return quality::rgb(c[0], c[1], c[2]); };
+  constexpr std::array stages{"pre_matrix", "post_matrix_pre_tone", "post_tone_prep_linear",
+                              "post_gamma_pre_curve", "post_curve", "rgba8_pre_jpeg"};
+  const auto measurements = quality::measure<stages.size()>(width, height, -1, [&](int x, int y) {
+    const size_t i = static_cast<size_t>(y) * width + x;
+    const auto* p = cameraRgb + i * 3;
+    const std::array<float, 3> linear{p[0], p[1], p[2]};
+    const auto corrected = applyColorTransform(linear, matrix);
+    const auto prepared = prepareTone(corrected, globalGain, localGain[i], shoulder).saturated;
+    const auto gamma = applyGamma(prepared);
+    const auto toned = applyToneCurve(gamma);
+    const auto* q = rgba + i * 4;
+    return std::array{asSample(linear), asSample(corrected), asSample(prepared),
+                      asSample(gamma), asSample(toned),
+                      quality::rgb(q[0] / 255.0f, q[1] / 255.0f, q[2] / 255.0f)};
+  });
+  for (size_t i = 0; i < stages.size(); ++i) quality::report(context, stages[i], measurements[i]);
+  quality::overhead(context, "develop_diagnostics", start);
+}
+
 static std::vector<float> developReference(const rawcamera::sr::Frame& raw,
                                            const rawcamera::sr::Calibration& calibration,
-                                           RawPreparation& timing) {
+                                           RawPreparation& timing, const quality::Context& context) {
   std::call_once(demosaicSelfTestFlag, runDemosaicSelfTest);
 
   const int width = raw.width, height = raw.height;
@@ -462,13 +494,16 @@ static std::vector<float> developReference(const rawcamera::sr::Frame& raw,
   rawcamera::demosaic_rcd(
       mosaic.data(), width, height, calibration.cfa, demosaicedRgb.data(), width * 3);
   timing.demosaicTime = DevelopClock::now() - demosaicStarted;
+  if (context.burst) {
+    quality::reportRcd(context, mosaic.data(), demosaicedRgb.data(), width, height, calibration.cfa);
+  }
   return demosaicedRgb;
 }
 
 static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int width, int height,
                                    const std::array<float, 9>& matrix, jfloatArray sharedToneParameters,
                                    bool reuseToneParameters, const RawPreparation& preparation,
-                                   const char* inputName) {
+                                   const char* inputName, const quality::Context& context) {
   auto allocationTime = preparation.allocationTime;
   const size_t pixelCount = static_cast<size_t>(width) * height;
   double luminanceSum = 0.0;
@@ -642,6 +677,10 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
     thread.join();
   }
   const auto renderTime = DevelopClock::now() - renderStarted;
+  if (context.burst) {
+    reportDevelopQuality(context, cameraRgb, rgba.data(), width, height, matrix,
+                         globalGain, localToneMap.data(), shoulderW);
+  }
   DevelopBandTimings renderTimings;
   for (const auto& timings : bandTimings) {
     renderTimings.merge(timings);
@@ -725,7 +764,7 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
 
 static void reconstructBurst(JNIEnv* env, const std::vector<rawcamera::sr::Frame>& frames,
                              int reference, rawcamera::sr::Calibration calibration,
-                             jdoubleArray noiseProfile, float* cameraRgb) {
+                             jdoubleArray noiseProfile, float* cameraRgb, const quality::Context& context) {
   const auto start = DevelopClock::now();
   std::array<double, 8> coefficients{};
   bool metadata = noiseProfile && env->GetArrayLength(noiseProfile) == 8;
@@ -745,6 +784,23 @@ static void reconstructBurst(JNIEnv* env, const std::vector<rawcamera::sr::Frame
   if (!metadata && !rawcamera::sr::estimateNoise(frames[reference], calibration)) {
     __android_log_print(ANDROID_LOG_DEBUG, "DEVELOP",
         "sr_noise=unavailable fallback=all reference=%d reference_fraction=1", reference);
+    if (context.burst) {
+      const auto diagnosticStart = quality::Clock::now();
+      const auto& base = frames[reference];
+      const auto metrics = quality::measureRgb(cameraRgb, base.width, base.height);
+      quality::report(context, "pre_reconstruction", metrics, reference);
+      quality::report(context, "post_reconstruction", metrics, reference);
+      __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+          "burst=%lld variant=%s stage=reconstruction reference=%d status=no_noise_profile rcd_fallback_pct=100",
+          quality::id(context.burst), context.variant, reference);
+      for (size_t i = 0; i < frames.size(); ++i) {
+        __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+            "burst=%lld variant=%s stage=contribution frame=%zu reference=%d effective_pct=%d",
+            quality::id(context.burst), context.variant, i, reference,
+            i == static_cast<size_t>(reference) ? 100 : 0);
+      }
+      quality::overhead(context, "reconstruction_diagnostics", diagnosticStart);
+    }
     return;
   }
   for (int c = 0; c < 4; ++c) {
@@ -752,9 +808,9 @@ static void reconstructBurst(JNIEnv* env, const std::vector<rawcamera::sr::Frame
         metadata ? "camera2" : "estimated", c, calibration.shot[c], calibration.read[c]);
   }
   const auto alignStart = DevelopClock::now();
-  const auto fields = rawcamera::sr::alignBurst(frames, reference, calibration);
+  const auto fields = rawcamera::sr::alignBurst(frames, reference, calibration, context.burst);
   const auto mergeStart = DevelopClock::now();
-  const auto stats = rawcamera::sr::reconstruct(frames, reference, calibration, fields, cameraRgb);
+  const auto stats = rawcamera::sr::reconstruct(frames, reference, calibration, fields, cameraRgb, context.burst);
   const auto end = DevelopClock::now();
   for (size_t i = 0; i < fields.size(); ++i) {
     __android_log_print(ANDROID_LOG_DEBUG, "DEVELOP", "sr_frame=%zu effective_fraction=%.6f",
@@ -774,7 +830,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     jfloat blackLevel, jfloat whiteLevel, jfloat gainR, jfloat gainGe, jfloat gainGo, jfloat gainB,
     jfloatArray colorMatrix, jfloatArray sharedToneParameters, jboolean reuseToneParameters,
     jobjectArray burstBuffers, jint rowStride, jint pixelStride, jint referenceIndex,
-    jdoubleArray noiseProfile) try {
+    jdoubleArray noiseProfile, jlong qualityBurst, jboolean singleRaw) try {
   if (!cfaPattern || !colorMatrix || env->GetArrayLength(colorMatrix) != 9 ||
       width < 2 || height < 2 || static_cast<jlong>(width) * height > INT32_MAX / 4 ||
       !(whiteLevel > blackLevel) || (reuseToneParameters && !sharedToneParameters) ||
@@ -800,14 +856,16 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     raw = {static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer)), width, height, width * 2, 2};
     if (!raw.data) return nullptr;
   }
+  const quality::Context context{qualityBurst,
+      burstBuffers ? "SUPER_RES_RAW" : (singleRaw ? "SINGLE_RAW" : "FUSED_RAW")};
   RawPreparation timing;
-  auto cameraRgb = developReference(raw, calibration, timing);
+  auto cameraRgb = developReference(raw, calibration, timing, context);
   if (burstBuffers) {
-    reconstructBurst(env, frames, referenceIndex, calibration, noiseProfile, cameraRgb.data());
+    reconstructBurst(env, frames, referenceIndex, calibration, noiseProfile, cameraRgb.data(), context);
     if (env->ExceptionCheck()) return nullptr;
   }
   return developLinearRgb(env, cameraRgb.data(), width, height, matrix, sharedToneParameters,
-                          reuseToneParameters, timing, burstBuffers ? "SUPER_RES" : "RCD");
+                          reuseToneParameters, timing, burstBuffers ? "SUPER_RES" : "RCD", context);
 } catch (const std::exception& e) {
   __android_log_print(ANDROID_LOG_ERROR, "DEVELOP", "nativeDevelopRaw: %s", e.what());
   return nullptr;

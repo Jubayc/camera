@@ -1,4 +1,5 @@
 #include "super_res.h"
+#include "raw_quality.h"
 
 #include <stdexcept>
 #include <system_error>
@@ -245,7 +246,7 @@ Color accumulate(const Frame& frame, float sx, float sy, float confidence,
 }  // namespace
 
 MergeStats reconstruct(const std::vector<Frame>& frames, int reference, const Calibration& cal,
-                       const std::vector<Field>& fields, float* rgb) {
+                       const std::vector<Field>& fields, float* rgb, int64_t qualityBurst) {
   if (!rgb || reference < 0 || static_cast<size_t>(reference) >= frames.size() ||
       fields.size() != frames.size() || !(cal.white > cal.black))
     throw std::invalid_argument("Invalid burst reconstruction inputs");
@@ -259,9 +260,31 @@ MergeStats reconstruct(const std::vector<Frame>& frames, int reference, const Ca
   }
   MergeStats stats{std::vector<double>(frames.size()), 0};
   const size_t pixels = static_cast<size_t>(base.width) * base.height;
+  const quality::Context context{qualityBurst, "SUPER_RES_RAW"};
+  const auto reportDetails = [&](const char* stage) {
+    const auto start = quality::Clock::now();
+    quality::report(context, stage, quality::measureRgb(rgb, base.width, base.height), reference);
+    quality::overhead(context, stage, start);
+  };
+  const auto reportResult = [&]() {
+    reportDetails("post_reconstruction");
+    const auto start = quality::Clock::now();
+    __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+        "burst=%lld variant=%s stage=reconstruction reference=%d fallback_pixels=%zu pixels=%zu rcd_fallback_pct=%.4f",
+        quality::id(qualityBurst), context.variant, reference, stats.fallbackPixels, pixels,
+        100.0 * stats.fallbackPixels / pixels);
+    for (size_t i = 0; i < stats.fraction.size(); ++i) {
+      __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+          "burst=%lld variant=%s stage=contribution frame=%zu reference=%d effective_pct=%.5f",
+          quality::id(qualityBurst), context.variant, i, reference, 100.0 * stats.fraction[i]);
+    }
+    quality::overhead(context, "reconstruction_logging", start);
+  };
+  if (qualityBurst) reportDetails("pre_reconstruction");
   if (frames.size() == 1 || w == 0 || h == 0) {
     stats.fraction[reference] = 1.0;
     stats.fallbackPixels = pixels;
+    if (qualityBurst) reportResult();
     return stats;
   }
   const Bayer bayer(cal);
@@ -340,6 +363,7 @@ MergeStats reconstruct(const std::vector<Frame>& frames, int reference, const Ca
     stats.fallbackPixels += part.fallbackPixels;
     for (size_t f = 0; f < frames.size(); ++f) stats.fraction[f] += part.fraction[f] / pixels;
   }
+  if (qualityBurst) reportResult();
   return stats;
 }
 

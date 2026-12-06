@@ -1,4 +1,5 @@
 #include "super_res.h"
+#include "raw_quality.h"
 
 #include <limits>
 #include <stdexcept>
@@ -359,11 +360,14 @@ Field direction(const std::vector<Image>& r, const std::vector<Image>& s, GuideN
 
 }  // namespace
 
-int selectReference(const std::vector<Frame>& frames) {
+int selectReference(const std::vector<Frame>& frames, int64_t qualityBurst) {
   if (frames.empty()) throw std::invalid_argument("empty burst");
   std::vector<std::array<Descriptor, 36>> features;
   for (const Frame& f : frames) features.push_back(describe(f));
   std::vector<float> score(frames.size(), 0.0f);
+  struct ScoreParts { double detail = 0, lumaPenalty = 0, clippedPenalty = 0; };
+  std::array<ScoreParts, 8> parts{};
+  const bool reportScores = qualityBurst && frames.size() == parts.size();
   for (size_t j = 0; j < features[0].size(); ++j) {
     std::vector<float> contrasts, levels;
     for (const auto& f : features) {
@@ -376,9 +380,26 @@ int selectReference(const std::vector<Frame>& frames) {
       float detail = std::clamp((d.contrast - typicalContrast) / (typicalContrast + 6), -1.0f, 0.3f);
       float discrepancy = std::abs(d.luma - typicalLuma) / (24 + typicalContrast);
       score[i] += detail - std::min(2.0f, discrepancy) - 0.5f * d.clipped;
+      if (reportScores) {
+        parts[i].detail += detail;
+        parts[i].lumaPenalty += std::min(2.0f, discrepancy);
+        parts[i].clippedPenalty += 0.5f * d.clipped;
+      }
     }
   }
-  return static_cast<int>(std::max_element(score.begin(), score.end()) - score.begin());
+  const int selected = static_cast<int>(std::max_element(score.begin(), score.end()) - score.begin());
+  if (reportScores) {
+    const auto start = quality::Clock::now();
+    for (size_t i = 0; i < score.size(); ++i) {
+      __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+          "burst=%lld stage=reference frame=%zu reference=%d score=%.6f "
+          "detail_score=%.6f luma_penalty=%.6f clipped_penalty=%.6f method=quad_gradient_consensus",
+          quality::id(qualityBurst), i, selected, score[i], parts[i].detail,
+          parts[i].lumaPenalty, parts[i].clippedPenalty);
+    }
+    quality::overhead({qualityBurst}, "reference_logging", start);
+  }
+  return selected;
 }
 
 Motion Field::at(float x, float y) const {
@@ -409,7 +430,41 @@ Motion Field::at(float x, float y) const {
   return m;
 }
 
-std::vector<Field> alignBurst(const std::vector<Frame>& frames, int reference, const Calibration& cal) {
+static void reportAlignment(int64_t burst, const std::vector<Field>& fields, int reference) {
+  const auto start = quality::Clock::now();
+  constexpr float kDiagnosticConfidence = 0.1f;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const auto& field = fields[i];
+    std::vector<float> dx, dy, lengths, confidence;
+    for (const auto& m : field.tiles) {
+      confidence.push_back(m.confidence);
+      if (m.confidence < kDiagnosticConfidence) continue;
+      dx.push_back(m.dx);
+      dy.push_back(m.dy);
+      lengths.push_back(std::hypot(m.dx, m.dy));
+    }
+    const auto quantile = [](std::vector<float>& values, double p) {
+      if (values.empty()) return std::numeric_limits<float>::quiet_NaN();
+      auto nth = values.begin() + static_cast<size_t>(p * (values.size() - 1));
+      std::nth_element(values.begin(), nth, values.end());
+      return *nth;
+    };
+    const auto q50x = quantile(dx, 0.5), q10x = quantile(dx, 0.1), q90x = quantile(dx, 0.9);
+    const auto q50y = quantile(dy, 0.5), q10y = quantile(dy, 0.1), q90y = quantile(dy, 0.9);
+    __android_log_print(ANDROID_LOG_DEBUG, quality::kTag,
+        "burst=%lld variant=SUPER_RES_RAW stage=alignment frame=%zu reference=%d "
+        "tile_step_px=%d reliable_tiles=%zu tiles=%zu reliable_pct=%.3f confidence_min=%.2f "
+        "confidence_p50=%.4f dx_p10_px=%.4f dx_p50_px=%.4f dx_p90_px=%.4f "
+        "dy_p10_px=%.4f dy_p50_px=%.4f dy_p90_px=%.4f displacement_p90_px=%.4f",
+        quality::id(burst), i, reference, field.step, dx.size(), field.tiles.size(),
+        field.tiles.empty() ? 0.0 : 100.0 * dx.size() / field.tiles.size(), kDiagnosticConfidence,
+        quantile(confidence, 0.5), q10x, q50x, q90x, q10y, q50y, q90y, quantile(lengths, 0.9));
+  }
+  quality::overhead({burst, "SUPER_RES_RAW"}, "alignment_diagnostics", start);
+}
+
+std::vector<Field> alignBurst(const std::vector<Frame>& frames, int reference, const Calibration& cal,
+                              int64_t qualityBurst) {
   const Frame& base = frames.at(reference);
   auto ref = pyramid(base, cal);
   const GuideNoise noise = guideNoise(cal);
@@ -437,6 +492,7 @@ std::vector<Field> alignBurst(const std::vector<Frame>& frames, int reference, c
     }
     result[i] = std::move(forward);
   }
+  if (qualityBurst) reportAlignment(qualityBurst, result, reference);
   return result;
 }
 

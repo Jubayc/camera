@@ -47,10 +47,10 @@ struct Field {
   Motion at(float x, float y) const;
 };
 
-int selectReference(const std::vector<Frame>& frames);
+int selectReference(const std::vector<Frame>& frames, int64_t qualityBurst = 0);
 bool estimateNoise(const Frame& frame, Calibration& calibration);
 std::vector<Field> alignBurst(const std::vector<Frame>& frames, int reference,
-                              const Calibration& calibration);
+                              const Calibration& calibration, int64_t qualityBurst = 0);
 
 struct MergeStats {
   // Average effective RGB mixing fraction per frame including reference fallback.
@@ -61,6 +61,6 @@ struct MergeStats {
 // rgb initially contains the white-balanced RCD reference and is updated in place.
 MergeStats reconstruct(const std::vector<Frame>& frames, int reference,
                        const Calibration& calibration, const std::vector<Field>& fields,
-                       float* rgb);
+                       float* rgb, int64_t qualityBurst = 0);
 
 }  // namespace rawcamera::sr

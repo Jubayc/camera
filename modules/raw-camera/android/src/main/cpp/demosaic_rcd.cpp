@@ -1,4 +1,5 @@
 #include "demosaic_common.h"
+#include "raw_quality.h"
 
 #include <android/log.h>
 
@@ -369,6 +370,20 @@ void demosaic_rcd(const float* raw, int width, int height, int cfaPattern,
       milliseconds(colorsAtGreenStarted - oppositeColorsStarted),
       milliseconds(rgbPackStarted - colorsAtGreenStarted),
       milliseconds(rgbPackFinished - rgbPackStarted));
+}
+
+void quality::reportRcd(const Context& context, const float* mosaic, const float* pixels,
+                        int width, int height, int cfa) {
+  const auto start = Clock::now();
+  const auto readMosaic = [&](int x, int y) {
+    const float value = mosaic[static_cast<size_t>(y) * width + x];
+    return Sample{value, 0, value >= 1.0f, value <= 0.0f};
+  };
+  const auto wb = measure<1>(width, height, cfa, [&](int x, int y) { return std::array{readMosaic(x, y)}; });
+  report(context, "post_wb_green", wb[0]);
+  reportBayerBounds(context, "post_wb_bayer_bounds", -1, width, height, readMosaic);
+  report(context, "post_rcd", measureRgb(pixels, width, height));
+  overhead(context, "rcd_diagnostics", start);
 }
 
 }  // namespace rawcamera
