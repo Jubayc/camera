@@ -4,6 +4,9 @@ project(rawfusion LANGUAGES CXX)
 
 add_library(rawfusion SHARED
   raw_fusion.cpp
+  super_res_alignment.cpp
+  super_res_merge.cpp
+  super_res_noise.cpp
   develop.cpp
   demosaic_rcd.cpp
 )

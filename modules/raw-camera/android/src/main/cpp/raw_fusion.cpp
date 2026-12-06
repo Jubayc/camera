@@ -1,10 +1,11 @@
 #include <jni.h>
 
-// RCD is the only RAW demosaicing mode used by this app.
+#include "burst_buffers.h"
 
 #include <android/log.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -13,10 +14,7 @@
 
 namespace {
 
-struct RawPlane {
-  const uint8_t* data;
-  jlong capacity;
-};
+using rawcamera::sr::Frame;
 
 struct GrayImage {
   int width;
@@ -33,23 +31,11 @@ struct TileAlignment {
 constexpr int kTileSize = 32;
 constexpr float kMaxTileError = 0.20f;
 
-uint16_t readRawPixel(const RawPlane& plane, int x, int y, int rowStride, int pixelStride) {
-  const jlong offset = static_cast<jlong>(y) * rowStride +
-                       static_cast<jlong>(x) * pixelStride;
-  uint16_t value = 0;
-  std::memcpy(&value, plane.data + offset, sizeof(value));
-  return value;
-}
-
 std::vector<GrayImage> buildPyramid(
-    const RawPlane& plane,
-    int width,
-    int height,
-    int rowStride,
-    int pixelStride) {
+    const Frame& plane) {
   GrayImage base;
-  base.width = width / 2;
-  base.height = height / 2;
+  base.width = plane.width / 2;
+  base.height = plane.height / 2;
   base.pixels.resize(static_cast<size_t>(base.width) * base.height);
 
   for (int y = 0; y < base.height; ++y) {
@@ -57,10 +43,8 @@ std::vector<GrayImage> buildPyramid(
       const int sensorX = x * 2;
       const int sensorY = y * 2;
       const uint32_t sum =
-          readRawPixel(plane, sensorX, sensorY, rowStride, pixelStride) +
-          readRawPixel(plane, sensorX + 1, sensorY, rowStride, pixelStride) +
-          readRawPixel(plane, sensorX, sensorY + 1, rowStride, pixelStride) +
-          readRawPixel(plane, sensorX + 1, sensorY + 1, rowStride, pixelStride);
+          plane.at(sensorX, sensorY) + plane.at(sensorX + 1, sensorY) +
+          plane.at(sensorX, sensorY + 1) + plane.at(sensorX + 1, sensorY + 1);
       base.pixels[static_cast<size_t>(y) * base.width + x] =
           static_cast<uint16_t>(sum / 4);
     }
@@ -233,14 +217,15 @@ static float medianByHistogram(const std::vector<float>& values) {
   return values.back();
 }
 
-static float estimateGrNoise(const uint16_t* pixels, int width, int height) {
+static float estimateGrNoise(const Frame& plane) {
+  const int width = plane.width, height = plane.height;
   std::vector<float> diffs;
   diffs.reserve(static_cast<size_t>(width) * height / 32U);
   for (int y = 0; y < height; ++y) {
-    const int startX = (y % 2 == 0) ? 1 : 0;
+    const int startX = y & 1;  // Green sites on GBRG.
     for (int x = startX; x + 2 < width; x += 16) {
-      const uint16_t left = pixels[static_cast<size_t>(y) * width + x];
-      const uint16_t right = pixels[static_cast<size_t>(y) * width + x + 2];
+      const uint16_t left = plane.at(x, y);
+      const uint16_t right = plane.at(x + 2, y);
       if (left < 70U || left > 900U || right < 70U || right > 900U) continue;
       diffs.push_back(std::abs(static_cast<float>(left) - static_cast<float>(right)));
     }
@@ -282,20 +267,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
   if (frameCount < 2) return -2;
 
   try {
-    std::vector<RawPlane> planes;
-    planes.reserve(frameCount);
-    for (jsize i = 0; i < frameCount; ++i) {
-      jobject buffer = env->GetObjectArrayElement(inputBuffers, i);
-      if (buffer == nullptr) return -3;
-      auto* data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
-      const jlong capacity = env->GetDirectBufferCapacity(buffer);
-      env->DeleteLocalRef(buffer);
-      const jlong required =
-          static_cast<jlong>(height - 1) * rowStride +
-          static_cast<jlong>(width - 1) * pixelStride + 2;
-      if (data == nullptr || capacity < required) return -4;
-      planes.push_back({data, capacity});
-    }
+    const auto planes = rawcamera::sr::burstBuffers(env, inputBuffers, width, height, rowStride, pixelStride);
 
     auto* output = static_cast<uint8_t*>(env->GetDirectBufferAddress(outputBuffer));
     const jlong outputCapacity = env->GetDirectBufferCapacity(outputBuffer);
@@ -304,17 +276,24 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
 
     std::vector<std::vector<GrayImage>> pyramids;
     pyramids.reserve(frameCount);
-    for (const RawPlane& plane : planes) {
-      pyramids.push_back(buildPyramid(plane, width, height, rowStride, pixelStride));
+    for (const Frame& plane : planes) {
+      pyramids.push_back(buildPyramid(plane));
     }
 
     int referenceIndex = 0;
-    double bestSharpness = sharpness(pyramids[0][0]);
-    for (int i = 1; i < frameCount; ++i) {
-      const double score = sharpness(pyramids[i][0]);
-      if (score > bestSharpness) {
-        bestSharpness = score;
-        referenceIndex = i;
+    if (frameCount == 8) {
+      const auto start = std::chrono::steady_clock::now();
+      referenceIndex = rawcamera::sr::selectReference(planes);
+      __android_log_print(ANDROID_LOG_DEBUG, "RAW_TIMING", "sr_reference=%d selection_ms=%.3f",
+          referenceIndex, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    } else {
+      double bestSharpness = sharpness(pyramids[0][0]);
+      for (int i = 1; i < frameCount; ++i) {
+        const double score = sharpness(pyramids[i][0]);
+        if (score > bestSharpness) {
+          bestSharpness = score;
+          referenceIndex = i;
+        }
       }
     }
 
@@ -351,7 +330,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
         const size_t tileIndex = static_cast<size_t>(tileY) * tileColumns + tileX;
         const size_t outputIndex = (static_cast<size_t>(y) * width + x) * 2;
         const uint16_t referenceValue =
-            readRawPixel(planes[referenceIndex], x, y, rowStride, pixelStride);
+            planes[referenceIndex].at(x, y);
         double weightedSum = referenceValue;
         double totalWeight = 1.0;
 
@@ -364,7 +343,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
           if (sourceX < 0 || sourceX >= width || sourceY < 0 || sourceY >= height) continue;
 
           const uint16_t sample =
-              readRawPixel(planes[frame], sourceX, sourceY, rowStride, pixelStride);
+              planes[frame].at(sourceX, sourceY);
           const double difference = std::abs(static_cast<int>(sample) - referenceValue);
           const double outlierLimit = std::max(384.0, referenceValue * 0.22);
           if (difference >= outlierLimit) continue;
@@ -381,10 +360,8 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeFuseRawFrames(
       }
     }
 
-    const uint16_t* fusedPixels = reinterpret_cast<const uint16_t*>(output);
-    const uint16_t* referencePixels = reinterpret_cast<const uint16_t*>(planes[referenceIndex].data);
-    const float referenceNoise = estimateGrNoise(referencePixels, width, height);
-    const float fusedNoise = estimateGrNoise(fusedPixels, width, height);
+    const float referenceNoise = estimateGrNoise(planes[referenceIndex]);
+    const float fusedNoise = estimateGrNoise({output, width, height, width * 2, 2});
     const float fusedRatio = referenceNoise > 0.0f ? (fusedNoise / referenceNoise) : 0.0f;
     __android_log_print(
         ANDROID_LOG_DEBUG,

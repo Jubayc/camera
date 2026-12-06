@@ -90,7 +90,7 @@ class RawCameraModule : Module() {
   ): Int
 
   private external fun nativeDevelopRaw(
-    rawBuffer: ByteBuffer,
+    rawBuffer: ByteBuffer?,
     width: Int,
     height: Int,
     cfaPattern: String,
@@ -102,7 +102,12 @@ class RawCameraModule : Module() {
     gainB: Float,
     colorMatrix: FloatArray,
     sharedToneParameters: FloatArray?,
-    reuseToneParameters: Boolean
+    reuseToneParameters: Boolean,
+    burstBuffers: Array<ByteBuffer>?,
+    rowStride: Int,
+    pixelStride: Int,
+    referenceIndex: Int,
+    noiseProfile: DoubleArray?
   ): ByteArray?
 
   companion object {
@@ -1333,7 +1338,24 @@ class RawCameraModule : Module() {
     // Gain global, seuil des hautes lumières et grille de gains locaux du développement natif.
     val sharedToneParameters = if (compareBurst) FloatArray(2 + 16 * 12) else null
 
-    fun developJpeg(rawBuffer: ByteBuffer, variant: String, reuseToneParameters: Boolean): ByteArray {
+    val savedJpegUris = mutableListOf<Uri>()
+    fun developAndSaveJpeg(
+      rawBuffer: ByteBuffer?,
+      variant: String,
+      reuseToneParameters: Boolean,
+      superRes: Boolean = false
+    ): Uri {
+      val noiseProfile = if (superRes) {
+        reference.result.get(CaptureResult.SENSOR_NOISE_PROFILE)?.let { profile ->
+          // JNI consumes (S, O) pairs in Camera2 CFA order.
+          DoubleArray(profile.size * 2) { index ->
+            val pair = profile[index / 2]
+            if (index % 2 == 0) pair.first else pair.second
+          }
+        }
+      } else {
+        null
+      }
       val developStartedAt = SystemClock.elapsedRealtime()
       val rgbaBytes = nativeDevelopRaw(
         rawBuffer = rawBuffer,
@@ -1348,7 +1370,12 @@ class RawCameraModule : Module() {
         gainB = gains[3],
         colorMatrix = colorMatrix,
         sharedToneParameters = sharedToneParameters,
-        reuseToneParameters = reuseToneParameters
+        reuseToneParameters = reuseToneParameters,
+        burstBuffers = if (superRes) inputBuffers else null,
+        rowStride = firstFrame.rowStride,
+        pixelStride = firstFrame.pixelStride,
+        referenceIndex = referenceIndex,
+        noiseProfile = noiseProfile
       ) ?: throw IllegalStateException("nativeDevelopRaw a retourné null pour ${width}x${height}")
       val nativeDevelopMs = SystemClock.elapsedRealtime() - developStartedAt
       val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -1358,9 +1385,10 @@ class RawCameraModule : Module() {
       } finally {
         bitmap.recycle()
       }
+      val demosaicMode = if (superRes) "super_res" else "rcd"
       Log.d(
         "RAW_TIMING",
-        "burst_id=$timestamp image=$variant demosaic_mode=rcd native_develop_ms=$nativeDevelopMs " +
+        "burst_id=$timestamp image=$variant demosaic_mode=$demosaicMode native_develop_ms=$nativeDevelopMs " +
           "develop_ms=${SystemClock.elapsedRealtime() - developStartedAt}"
       )
       val rgbMean = rgbaMean(rgbaBytes)
@@ -1369,37 +1397,32 @@ class RawCameraModule : Module() {
         "burst_id=$timestamp image=$variant mean_rgb_final=${rgbMean.first},${rgbMean.second},${rgbMean.third} " +
           "source=${colorCalibration.source}"
       )
-      return jpegBytes
+      val fileName = if (compareBurst) "IMG_${timestamp}_${variant}.jpg" else "IMG_${timestamp}_bilinear.jpg"
+      return saveDevelopedJpegToMediaStore(context, jpegBytes, fileName).also { savedJpegUris.add(it) }
     }
 
-    val fusedJpeg = developJpeg(outputBuffer, "FUSED_RAW", reuseToneParameters = false)
-    val singleJpegUri = if (compareBurst) {
-      // JNI attend un RAW16 contigu. La sortie de fusion a déjà été développée et écrite en DNG.
-      val referencePixels = reference.pixels.duplicate().order(ByteOrder.nativeOrder())
-      outputBuffer.clear()
-      for (y in 0 until height) {
-        val rowOffset = y * reference.rowStride
-        for (x in 0 until width) {
-          outputBuffer.putShort(referencePixels.getShort(rowOffset + x * reference.pixelStride))
-        }
-      }
-      outputBuffer.rewind()
-      saveDevelopedJpegToMediaStore(
-        context,
-        developJpeg(outputBuffer, "SINGLE_RAW", reuseToneParameters = true),
-        "IMG_${timestamp}_SINGLE_RAW.jpg"
-      )
-    } else {
-      null
-    }
-    val fusedJpegName = if (compareBurst) "IMG_${timestamp}_FUSED_RAW.jpg" else "IMG_${timestamp}_bilinear.jpg"
     val jpegUri = try {
-      saveDevelopedJpegToMediaStore(context, fusedJpeg, fusedJpegName)
+      val fusedJpegUri = developAndSaveJpeg(outputBuffer, "FUSED_RAW", reuseToneParameters = false)
+      if (compareBurst) {
+        // Réutilise le buffer contigu après l'écriture du DNG Bayer et du JPEG de fusion.
+        val referencePixels = reference.pixels.duplicate().order(ByteOrder.nativeOrder())
+        outputBuffer.clear()
+        for (y in 0 until height) {
+          val rowOffset = y * reference.rowStride
+          for (x in 0 until width) {
+            outputBuffer.putShort(referencePixels.getShort(rowOffset + x * reference.pixelStride))
+          }
+        }
+        outputBuffer.rewind()
+        developAndSaveJpeg(outputBuffer, "SINGLE_RAW", reuseToneParameters = true)
+        developAndSaveJpeg(null, "SUPER_RES_RAW", reuseToneParameters = true, superRes = true)
+      }
+      fusedJpegUri
     } catch (e: Exception) {
-      if (singleJpegUri != null) {
+      for (uri in savedJpegUris) {
         try {
-          if (resolver.delete(singleJpegUri, null, null) == 0) {
-            Log.w(TAG, "Impossible de supprimer la photo JPEG partielle: $singleJpegUri")
+          if (resolver.delete(uri, null, null) == 0) {
+            Log.w(TAG, "Impossible de supprimer la photo JPEG partielle: $uri")
           }
         } catch (cleanupError: Exception) {
           e.addSuppressed(cleanupError)
@@ -1854,11 +1877,13 @@ class RawCameraModule : Module() {
       true
     )
 
-    val output = ByteArrayOutputStream()
-    val bitmapToWrite = if (rotated === bitmap) bitmap else rotated
-    bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, 95, output)
-    if (rotated !== bitmap) rotated.recycle()
-    return output.toByteArray()
+    return try {
+      val output = ByteArrayOutputStream()
+      check(rotated.compress(Bitmap.CompressFormat.JPEG, 95, output)) { "La compression JPEG a échoué" }
+      output.toByteArray()
+    } finally {
+      if (rotated !== bitmap) rotated.recycle()
+    }
   }
 
   private fun saveDevelopedJpegToMediaStore(

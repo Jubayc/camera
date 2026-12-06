@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include "demosaic_common.h"
+#include "burst_buffers.h"
 
 #include <algorithm>
 #include <array>
@@ -415,85 +416,35 @@ static void processDevelopBand(const DevelopBandTask& task) {
   }
 }
 
-}  // namespace
+struct RawPreparation {
+  DevelopDuration allocationTime{}, rawPreparationTime{}, demosaicTime{};
+  uint64_t clippedCount = 0;
+  SampledTiming normalizationTiming, whiteBalanceTiming;
+};
 
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
-    JNIEnv* env,
-    jobject,
-    jobject rawBuffer,
-    jint width,
-    jint height,
-    jstring cfaPattern,
-    jfloat blackLevel,
-    jfloat whiteLevel,
-    jfloat gainR,
-    jfloat gainGe,
-    jfloat gainGo,
-    jfloat gainB,
-    jfloatArray colorMatrix,
-    jfloatArray sharedToneParameters,
-    jboolean reuseToneParameters) {
-  if ((reuseToneParameters && sharedToneParameters == nullptr) ||
-      (sharedToneParameters != nullptr &&
-       env->GetArrayLength(sharedToneParameters) != kToneParameterCount)) {
-    return nullptr;
-  }
-  if (rawBuffer == nullptr || width <= 0 || height <= 0) {
-    return nullptr;
-  }
-
-  auto* raw = static_cast<const uint16_t*>(env->GetDirectBufferAddress(rawBuffer));
-  const jlong capacity = env->GetDirectBufferCapacity(rawBuffer);
-  if (raw == nullptr || capacity < static_cast<jlong>(width) * height * static_cast<jlong>(sizeof(uint16_t))) {
-    return nullptr;
-  }
-
-  const char* patternValue = env->GetStringUTFChars(cfaPattern, nullptr);
-  const CfaPattern pattern = parseCfaPattern(patternValue);
-  env->ReleaseStringUTFChars(cfaPattern, patternValue);
-
-  std::array<float, 9> matrix = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  if (colorMatrix != nullptr) {
-    const jsize count = env->GetArrayLength(colorMatrix);
-    const jfloat* matrixValues = env->GetFloatArrayElements(colorMatrix, nullptr);
-    if (matrixValues != nullptr && count >= 9) {
-      for (int i = 0; i < 9; ++i) {
-        matrix[i] = matrixValues[i];
-      }
-      env->ReleaseFloatArrayElements(colorMatrix, const_cast<jfloat*>(matrixValues), JNI_ABORT);
-    }
-  }
-
+static std::vector<float> developReference(const rawcamera::sr::Frame& raw,
+                                           const rawcamera::sr::Calibration& calibration,
+                                           RawPreparation& timing) {
   std::call_once(demosaicSelfTestFlag, runDemosaicSelfTest);
 
-  const int cfaIndex = cfaPatternToIndex(pattern);
-  const float normalizationRange = std::max(1.0f, whiteLevel - blackLevel);
+  const int width = raw.width, height = raw.height;
   auto allocationStarted = DevelopClock::now();
   std::vector<float> mosaic(static_cast<size_t>(width) * height);
-  DevelopDuration allocationTime = DevelopClock::now() - allocationStarted;
-  uint64_t clippedCount = 0;
-  SampledTiming normalizationTiming;
-  SampledTiming whiteBalanceTiming;
+  timing.allocationTime = DevelopClock::now() - allocationStarted;
   const auto rawPreparationStarted = DevelopClock::now();
   for (int y = 0; y < height; ++y) {
     for (int x = 0; x < width; ++x) {
       const size_t index = static_cast<size_t>(y) * width + x;
       const auto preparePixel = [&](auto measure) {
         PixelTimer<decltype(measure)::value> timer;
-        const float normalized = clamp01((static_cast<float>(raw[index]) - blackLevel) /
-                                         normalizationRange);
-        timer.finishStage(normalizationTiming, normalized);
-        const int channel = rawcamera::cfaPatternIndex(x, y, cfaIndex);
-        const float gain = channel == 0 ? gainR
-            : channel == 2 ? gainB
-            : (y % 2 == 0 ? gainGe : gainGo);
-        const float scaled = normalized * gain;
+        const float normalized = calibration.normalized(raw.at(x, y));
+        timer.finishStage(timing.normalizationTiming, normalized);
+        const float scaled = normalized * calibration.gain[calibration.gainIndex(x, y)];
         if (scaled > 1.0f) {
-          ++clippedCount;
+          ++timing.clippedCount;
         }
         mosaic[index] = std::min(scaled, 1.0f);
-        timer.finishStage(whiteBalanceTiming, mosaic[index]);
+        timer.finishStage(timing.whiteBalanceTiming, mosaic[index]);
       };
       if (samplePixelTiming(index)) {
         preparePixel(std::true_type{});
@@ -502,20 +453,27 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       }
     }
   }
-  const auto rawPreparationTime = DevelopClock::now() - rawPreparationStarted;
+  timing.rawPreparationTime = DevelopClock::now() - rawPreparationStarted;
 
   allocationStarted = DevelopClock::now();
   std::vector<float> demosaicedRgb(static_cast<size_t>(width) * height * 3U);
-  allocationTime += DevelopClock::now() - allocationStarted;
+  timing.allocationTime += DevelopClock::now() - allocationStarted;
   const auto demosaicStarted = DevelopClock::now();
   rawcamera::demosaic_rcd(
-      mosaic.data(), width, height, cfaIndex, demosaicedRgb.data(), width * 3);
-  const auto demosaicTime = DevelopClock::now() - demosaicStarted;
+      mosaic.data(), width, height, calibration.cfa, demosaicedRgb.data(), width * 3);
+  timing.demosaicTime = DevelopClock::now() - demosaicStarted;
+  return demosaicedRgb;
+}
 
+static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int width, int height,
+                                   const std::array<float, 9>& matrix, jfloatArray sharedToneParameters,
+                                   bool reuseToneParameters, const RawPreparation& preparation,
+                                   const char* inputName) {
+  auto allocationTime = preparation.allocationTime;
   const size_t pixelCount = static_cast<size_t>(width) * height;
   double luminanceSum = 0.0;
   std::vector<float> luminanceHistogram;
-  allocationStarted = DevelopClock::now();
+  auto allocationStarted = DevelopClock::now();
   luminanceHistogram.reserve(pixelCount);
   allocationTime += DevelopClock::now() - allocationStarted;
   SampledTiming statisticsColorTiming;
@@ -523,7 +481,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
   for (size_t index = 0; index < pixelCount; ++index) {
     const size_t rgbIndex = index * 3U;
     const std::array<float, 3> demosaiced = {
-        demosaicedRgb[rgbIndex], demosaicedRgb[rgbIndex + 1], demosaicedRgb[rgbIndex + 2]};
+        cameraRgb[rgbIndex], cameraRgb[rgbIndex + 1], cameraRgb[rgbIndex + 2]};
     const auto transformPixel = [&](auto measure) {
       PixelTimer<decltype(measure)::value> timer;
       const auto matrixRgb = applyColorTransform(demosaiced, matrix);
@@ -667,7 +625,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
     const int yEnd = std::min(height, yStart + bandHeight);
     if (yStart >= yEnd) break;
     threads.emplace_back(processDevelopBand, DevelopBandTask{
-        demosaicedRgb.data(),
+        cameraRgb,
         width,
         matrix,
         globalGain,
@@ -704,12 +662,13 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       meanLuminance,
       globalGain,
       shoulderW,
-      static_cast<unsigned long long>(clippedCount));
+      static_cast<unsigned long long>(preparation.clippedCount));
   __android_log_print(
       ANDROID_LOG_DEBUG,
       "DEVELOP",
-      "RGB_RCD=%.6f,%.6f,%.6f "
+      "RGB_%s=%.6f,%.6f,%.6f "
       "RGB_MATRIX=%.6f,%.6f,%.6f",
+      inputName,
       sums[0] / pixelCountDouble,
       sums[1] / pixelCountDouble,
       sums[2] / pixelCountDouble,
@@ -741,7 +700,7 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       "luminance_pass_ms=%.3f global_gain_ms=%.3f local_gain_ms=%.3f local_gain_stats_ms=%.3f "
       "shoulder_setup_ms=%.3f render_ms=%.3f jni_copy_ms=%.3f",
       width, height, static_cast<int>(reuseToneParameters), threads.size(),
-      milliseconds(allocationTime), milliseconds(rawPreparationTime), milliseconds(demosaicTime),
+      milliseconds(allocationTime), milliseconds(preparation.rawPreparationTime), milliseconds(preparation.demosaicTime),
       milliseconds(luminanceTime), milliseconds(globalGainTime), milliseconds(localGainTime),
       milliseconds(localStatsTime), milliseconds(shoulderTime), milliseconds(renderTime),
       milliseconds(jniCopyTime));
@@ -752,9 +711,9 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       "color_transform_stats_est_ms=%.3f color_transform_render_est_ms=%.3f "
       "tone_preparation_est_ms=%.3f srgb_gamma_est_ms=%.3f tone_curve_est_ms=%.3f "
       "quantize_8bit_est_ms=%.3f",
-      static_cast<int>(reuseToneParameters), pixelCount, normalizationTiming.samples,
-      normalizationTiming.estimatedMilliseconds(pixelCount),
-      whiteBalanceTiming.estimatedMilliseconds(pixelCount),
+      static_cast<int>(reuseToneParameters), pixelCount, preparation.normalizationTiming.samples,
+      preparation.normalizationTiming.estimatedMilliseconds(pixelCount),
+      preparation.whiteBalanceTiming.estimatedMilliseconds(pixelCount),
       statisticsColorTiming.estimatedMilliseconds(pixelCount),
       renderTimings.colorTransform.estimatedMilliseconds(pixelCount),
       renderTimings.tonePreparation.estimatedMilliseconds(pixelCount),
@@ -762,4 +721,94 @@ Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
       renderTimings.toneCurve.estimatedMilliseconds(pixelCount),
       renderTimings.quantize.estimatedMilliseconds(pixelCount));
   return result;
+}
+
+static void reconstructBurst(JNIEnv* env, const std::vector<rawcamera::sr::Frame>& frames,
+                             int reference, rawcamera::sr::Calibration calibration,
+                             jdoubleArray noiseProfile, float* cameraRgb) {
+  const auto start = DevelopClock::now();
+  std::array<double, 8> coefficients{};
+  bool metadata = noiseProfile && env->GetArrayLength(noiseProfile) == 8;
+  if (metadata) {
+    env->GetDoubleArrayRegion(noiseProfile, 0, 8, coefficients.data());
+    if (env->ExceptionCheck()) return;
+    for (int site = 0; site < 4; ++site) {
+      const int channel = calibration.gainIndex(site % 2, site / 2);
+      const float shot = static_cast<float>(coefficients[2 * site]);
+      const float read = static_cast<float>(coefficients[2 * site + 1]);
+      metadata &= std::isfinite(shot) && std::isfinite(read) && shot >= 0 && read >= 0 &&
+                  (shot > 0 || read > 0);
+      calibration.shot[channel] = shot;
+      calibration.read[channel] = read;
+    }
+  }
+  if (!metadata && !rawcamera::sr::estimateNoise(frames[reference], calibration)) {
+    __android_log_print(ANDROID_LOG_DEBUG, "DEVELOP",
+        "sr_noise=unavailable fallback=all reference=%d reference_fraction=1", reference);
+    return;
+  }
+  for (int c = 0; c < 4; ++c) {
+    __android_log_print(ANDROID_LOG_DEBUG, "DEVELOP", "sr_noise=%s gain_index=%d shot=%.8g read=%.8g",
+        metadata ? "camera2" : "estimated", c, calibration.shot[c], calibration.read[c]);
+  }
+  const auto alignStart = DevelopClock::now();
+  const auto fields = rawcamera::sr::alignBurst(frames, reference, calibration);
+  const auto mergeStart = DevelopClock::now();
+  const auto stats = rawcamera::sr::reconstruct(frames, reference, calibration, fields, cameraRgb);
+  const auto end = DevelopClock::now();
+  for (size_t i = 0; i < fields.size(); ++i) {
+    __android_log_print(ANDROID_LOG_DEBUG, "DEVELOP", "sr_frame=%zu effective_fraction=%.6f",
+                        i, stats.fraction[i]);
+  }
+  __android_log_print(ANDROID_LOG_DEBUG, "RAW_TIMING",
+      "sr_reference=%d fallback_pixels=%zu noise_ms=%.3f align_ms=%.3f merge_ms=%.3f total_ms=%.3f",
+      reference, stats.fallbackPixels, milliseconds(alignStart - start), milliseconds(mergeStart - alignStart),
+      milliseconds(end - mergeStart), milliseconds(end - start));
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_expo_modules_rawcamera_RawCameraModule_nativeDevelopRaw(
+    JNIEnv* env, jobject, jobject rawBuffer, jint width, jint height, jstring cfaPattern,
+    jfloat blackLevel, jfloat whiteLevel, jfloat gainR, jfloat gainGe, jfloat gainGo, jfloat gainB,
+    jfloatArray colorMatrix, jfloatArray sharedToneParameters, jboolean reuseToneParameters,
+    jobjectArray burstBuffers, jint rowStride, jint pixelStride, jint referenceIndex,
+    jdoubleArray noiseProfile) try {
+  if (!cfaPattern || !colorMatrix || env->GetArrayLength(colorMatrix) != 9 ||
+      width < 2 || height < 2 || static_cast<jlong>(width) * height > INT32_MAX / 4 ||
+      !(whiteLevel > blackLevel) || (reuseToneParameters && !sharedToneParameters) ||
+      (sharedToneParameters && env->GetArrayLength(sharedToneParameters) != kToneParameterCount)) return nullptr;
+  const char* pattern = env->GetStringUTFChars(cfaPattern, nullptr);
+  if (!pattern) return nullptr;
+  const int cfa = cfaPatternToIndex(parseCfaPattern(pattern));
+  env->ReleaseStringUTFChars(cfaPattern, pattern);
+  const rawcamera::sr::Calibration calibration{cfa, blackLevel, whiteLevel, {gainR, gainGe, gainGo, gainB}, {}, {}};
+  std::array<float, 9> matrix;
+  env->GetFloatArrayRegion(colorMatrix, 0, 9, matrix.data());
+  if (env->ExceptionCheck()) return nullptr;
+
+  std::vector<rawcamera::sr::Frame> frames;
+  rawcamera::sr::Frame raw{};
+  if (burstBuffers) {
+    frames = rawcamera::sr::burstBuffers(env, burstBuffers, width, height, rowStride, pixelStride);
+    if (frames.size() != 8 || referenceIndex < 0 || referenceIndex >= int(frames.size())) return nullptr;
+    raw = frames[referenceIndex];
+  } else {
+    if (!rawBuffer || env->GetDirectBufferCapacity(rawBuffer) < static_cast<jlong>(width) * height * 2)
+      return nullptr;
+    raw = {static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawBuffer)), width, height, width * 2, 2};
+    if (!raw.data) return nullptr;
+  }
+  RawPreparation timing;
+  auto cameraRgb = developReference(raw, calibration, timing);
+  if (burstBuffers) {
+    reconstructBurst(env, frames, referenceIndex, calibration, noiseProfile, cameraRgb.data());
+    if (env->ExceptionCheck()) return nullptr;
+  }
+  return developLinearRgb(env, cameraRgb.data(), width, height, matrix, sharedToneParameters,
+                          reuseToneParameters, timing, burstBuffers ? "SUPER_RES" : "RCD");
+} catch (const std::exception& e) {
+  __android_log_print(ANDROID_LOG_ERROR, "DEVELOP", "nativeDevelopRaw: %s", e.what());
+  return nullptr;
 }
