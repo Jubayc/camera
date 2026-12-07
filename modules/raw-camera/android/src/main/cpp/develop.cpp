@@ -88,6 +88,9 @@ constexpr float kSaturationMultiplier = 1.15f;
 constexpr float kTargetMedian = 0.18f;
 constexpr float kLocalTarget = 0.18f;
 constexpr float kLocalMaxGain = 2.0f;
+constexpr float kHighlightKnee = 0.8f;
+// sRGB(H) * (1 + kToneCurveStrength / 8) must stay below 254.5 / 255.
+constexpr float kHighlightCeiling = 0.96f;
 
 enum class CfaPattern {
   RGGB,
@@ -109,27 +112,11 @@ static inline float clamp01(float value) {
   return std::clamp(value, 0.0f, 1.0f);
 }
 
-static inline float shoulderCompress(float luminance, float shoulderStart, float shoulderEnd) {
-  if (luminance <= shoulderStart) return luminance;
-  if (shoulderEnd <= shoulderStart) return 1.0f;
-  const float span = shoulderEnd - shoulderStart;
-  const float compressed = shoulderStart +
-      (luminance - shoulderStart) * (1.0f - shoulderStart) / std::max(span, 1.0e-6f);
-  return std::clamp(compressed, shoulderStart, 1.0f);
-}
-
-static std::array<float, 3> blendToGrayAtSameLuminance(
-    const std::array<float, 3>& rgb,
-    float luminanceValue) {
-  const float maxChannel = std::max({rgb[0], rgb[1], rgb[2]});
-  if (maxChannel <= 1.0f) return rgb;
-  const float gray = std::clamp(luminanceValue, 0.0f, 1.0f);
-  const float delta = std::max(1.0e-6f, maxChannel - gray);
-  const float alpha = std::clamp((maxChannel - 1.0f) / delta, 0.0f, 1.0f);
-  return {
-      rgb[0] + (gray - rgb[0]) * alpha,
-      rgb[1] + (gray - rgb[1]) * alpha,
-      rgb[2] + (gray - rgb[2]) * alpha};
+static inline float shoulderCompress(float peak) {
+  if (peak <= kHighlightKnee) return peak;
+  constexpr float headroom = kHighlightCeiling - kHighlightKnee;
+  const float excess = peak - kHighlightKnee;
+  return kHighlightKnee + headroom * (excess / (headroom + excess));
 }
 
 static inline float srgbGamma(float value) {
@@ -148,25 +135,25 @@ static inline float luminance(const std::array<float, 3>& rgb) {
   return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
 }
 
-static inline float localToneMapGain(float meanLuma) {
-  if (meanLuma < 1.0e-6f) {
-    return kLocalMaxGain;
-  }
-  return std::clamp(kLocalTarget / meanLuma, 1.0f, kLocalMaxGain);
+static inline float localToneMapGain(float meanLuma, float globalGain) {
+  const float exposedMean = std::max(1.0e-6f, meanLuma * globalGain);
+  return std::clamp(kLocalTarget / exposedMean, 1.0f, kLocalMaxGain);
 }
 
 constexpr int kGridCols = 16;
 constexpr int kGridRows = 12;
-constexpr int kToneParameterCount = 2 + kGridCols * kGridRows;
+// Preserve the JNI layout: global gain, highlight ceiling, local gain grid.
+constexpr int kToneGridOffset = 2;
+constexpr int kToneParameterCount = kToneGridOffset + kGridCols * kGridRows;
 
 static std::vector<float> computeLocalToneGrid(
     const std::vector<float>& luminanceValues,
     int width,
     int height,
+    float globalGain,
     DevelopDuration& allocationTime) {
   const auto allocationStarted = DevelopClock::now();
   std::vector<float> grid(static_cast<size_t>(kGridCols) * kGridRows, 1.0f);
-  std::vector<float> meanValues(static_cast<size_t>(kGridCols) * kGridRows, 0.0f);
   allocationTime += DevelopClock::now() - allocationStarted;
 
   const int tileWidth = std::max(1, (width + kGridCols - 1) / kGridCols);
@@ -188,9 +175,10 @@ static std::vector<float> computeLocalToneGrid(
           }
         }
       }
-      const float mean = count > 0U ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
-      meanValues[static_cast<size_t>(gy * kGridCols + gx)] = mean;
-      grid[static_cast<size_t>(gy * kGridCols + gx)] = localToneMapGain(mean);
+      if (count > 0) {
+        const float mean = static_cast<float>(sum / static_cast<double>(count));
+        grid[static_cast<size_t>(gy * kGridCols + gx)] = localToneMapGain(mean, globalGain);
+      }
     }
   }
 
@@ -320,7 +308,6 @@ struct DevelopBandTask {
   std::array<float, 9> colorMatrix;
   float globalGain;
   const float* localToneMap;
-  float shoulderEnd;
   int yStart;
   int yEnd;
   uint8_t* rgba;
@@ -329,30 +316,23 @@ struct DevelopBandTask {
 };
 
 struct TonePreparation {
-  std::array<float, 3> gained, highlighted, saturated;
+  std::array<float, 3> gained, saturated, compressed;
 };
 
 static TonePreparation prepareTone(const std::array<float, 3>& matrixRgb,
-                                   float globalGain, float localGain, float shoulderEnd) {
+                                   float globalGain, float localGain) {
   const std::array<float, 3> gained = {
       std::max(0.0f, matrixRgb[0]) * globalGain * localGain,
       std::max(0.0f, matrixRgb[1]) * globalGain * localGain,
       std::max(0.0f, matrixRgb[2]) * globalGain * localGain};
   const float gainedLuminance = luminance(gained);
-  const float shoulderLuminance = shoulderCompress(gainedLuminance, 0.8f, shoulderEnd);
-  const float highlightFactor =
-      gainedLuminance > 1.0e-6f ? shoulderLuminance / gainedLuminance : 0.0f;
-  std::array<float, 3> highlighted = {
-      gained[0] * highlightFactor, gained[1] * highlightFactor, gained[2] * highlightFactor};
-  const float highlightedLuminance = luminance(highlighted);
-  if (std::max({highlighted[0], highlighted[1], highlighted[2]}) > 1.0f) {
-    highlighted = blendToGrayAtSameLuminance(highlighted, highlightedLuminance);
-  }
-  const float saturationLuminance = luminance(highlighted);
-  return {gained, highlighted, {
-      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[0] - saturationLuminance)),
-      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[1] - saturationLuminance)),
-      clamp01(saturationLuminance + kSaturationMultiplier * (highlighted[2] - saturationLuminance))}};
+  const std::array<float, 3> saturated = {
+      std::max(0.0f, gainedLuminance + kSaturationMultiplier * (gained[0] - gainedLuminance)),
+      std::max(0.0f, gainedLuminance + kSaturationMultiplier * (gained[1] - gainedLuminance)),
+      std::max(0.0f, gainedLuminance + kSaturationMultiplier * (gained[2] - gainedLuminance))};
+  const float peak = std::max({saturated[0], saturated[1], saturated[2]});
+  const float scale = peak > kHighlightKnee ? shoulderCompress(peak) / peak : 1.0f;
+  return {gained, saturated, {saturated[0] * scale, saturated[1] * scale, saturated[2] * scale}};
 }
 
 static std::array<float, 3> applyGamma(const std::array<float, 3>& linear) {
@@ -385,9 +365,9 @@ static void processDevelopBand(const DevelopBandTask& task) {
         const float localGain = task.localToneMap != nullptr
             ? task.localToneMap[static_cast<size_t>(y * task.width + x)]
             : 1.0f;
-        const auto tone = prepareTone(matrixRgb, task.globalGain, localGain, task.shoulderEnd);
-        timer.finishStage(task.timings->tonePreparation, tone.saturated);
-        const auto gamma = applyGamma(tone.saturated);
+        const auto tone = prepareTone(matrixRgb, task.globalGain, localGain);
+        timer.finishStage(task.timings->tonePreparation, tone.compressed);
+        const auto gamma = applyGamma(tone.compressed);
         timer.finishStage(task.timings->gamma, gamma);
         const auto toned = applyToneCurve(gamma);
         timer.finishStage(task.timings->toneCurve, toned);
@@ -400,9 +380,9 @@ static void processDevelopBand(const DevelopBandTask& task) {
         sums[6] += tone.gained[0];
         sums[7] += tone.gained[1];
         sums[8] += tone.gained[2];
-        sums[9] += tone.highlighted[0];
-        sums[10] += tone.highlighted[1];
-        sums[11] += tone.highlighted[2];
+        sums[9] += tone.compressed[0];
+        sums[10] += tone.compressed[1];
+        sums[11] += tone.compressed[2];
         sums[12] += toned[0];
         sums[13] += toned[1];
         sums[14] += toned[2];
@@ -432,21 +412,23 @@ struct RawPreparation {
 static void reportDevelopQuality(const quality::Context& context, const float* cameraRgb,
                                  const uint8_t* rgba, int width, int height,
                                  const std::array<float, 9>& matrix, float globalGain,
-                                 const float* localGain, float shoulder) {
+                                 const float* localGain) {
   const auto start = quality::Clock::now();
   const auto asSample = [](const std::array<float, 3>& c) { return quality::rgb(c[0], c[1], c[2]); };
-  constexpr std::array stages{"pre_matrix", "post_matrix_pre_tone", "post_tone_prep_linear",
+  constexpr std::array stages{"pre_matrix", "post_matrix_pre_tone", "post_saturation_pre_compression",
+                              "post_tone_prep_linear",
                               "post_gamma_pre_curve", "post_curve", "rgba8_pre_jpeg"};
   const auto measurements = quality::measure<stages.size()>(width, height, -1, [&](int x, int y) {
     const size_t i = static_cast<size_t>(y) * width + x;
     const auto* p = cameraRgb + i * 3;
     const std::array<float, 3> linear{p[0], p[1], p[2]};
     const auto corrected = applyColorTransform(linear, matrix);
-    const auto prepared = prepareTone(corrected, globalGain, localGain[i], shoulder).saturated;
-    const auto gamma = applyGamma(prepared);
+    const auto prepared = prepareTone(corrected, globalGain, localGain[i]);
+    const auto gamma = applyGamma(prepared.compressed);
     const auto toned = applyToneCurve(gamma);
     const auto* q = rgba + i * 4;
-    return std::array{asSample(linear), asSample(corrected), asSample(prepared),
+    return std::array{asSample(linear), asSample(corrected), asSample(prepared.saturated),
+                      asSample(prepared.compressed),
                       asSample(gamma), asSample(toned),
                       quality::rgb(q[0] / 255.0f, q[1] / 255.0f, q[2] / 255.0f)};
   });
@@ -576,11 +558,11 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
   const auto localGainStarted = DevelopClock::now();
   const auto globalGainTime = localGainStarted - globalGainStarted;
   if (!reuseToneParameters) {
-    const auto grid = computeLocalToneGrid(luminanceHistogram, width, height, allocationTime);
-    std::copy(grid.begin(), grid.end(), toneParameters.begin() + 2);
+    const auto grid = computeLocalToneGrid(luminanceHistogram, width, height, globalGain, allocationTime);
+    std::copy(grid.begin(), grid.end(), toneParameters.begin() + kToneGridOffset);
   }
   const auto localToneMap = interpolateLocalToneMap(
-      toneParameters.data() + 2, width, height, allocationTime);
+      toneParameters.data() + kToneGridOffset, width, height, allocationTime);
   const auto localStatsStarted = DevelopClock::now();
   const auto localGainTime = localStatsStarted - localGainStarted;
   float localToneMin = 1.0f;
@@ -604,43 +586,14 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
       localToneMax,
       localToneMean);
 
-  const auto shoulderStarted = DevelopClock::now();
-  float shoulderW = 1.0f;
-  if (!luminanceHistogram.empty()) {
-    const float maxLuminance = *std::max_element(luminanceHistogram.begin(), luminanceHistogram.end());
-    if (maxLuminance > 0.0f) {
-      const int bins = 4096;
-      allocationStarted = DevelopClock::now();
-      std::vector<uint32_t> histogram(static_cast<size_t>(bins) + 1U, 0U);
-      allocationTime += DevelopClock::now() - allocationStarted;
-      for (float value : luminanceHistogram) {
-        const int bin = std::min(
-            bins,
-            std::max(0, static_cast<int>(std::floor(std::clamp(value, 0.0f, maxLuminance) /
-                                               std::max(maxLuminance, 1.0e-6f) * bins))));
-        ++histogram[static_cast<size_t>(bin)];
-      }
-      const size_t target = std::max<size_t>(1U, static_cast<size_t>(std::ceil(0.999f * luminanceHistogram.size())));
-      size_t cumulative = 0;
-      for (int bin = 0; bin <= bins; ++bin) {
-        cumulative += histogram[static_cast<size_t>(bin)];
-        if (cumulative >= target) {
-          shoulderW = static_cast<float>(bin) / static_cast<float>(bins) * maxLuminance;
-          break;
-        }
-      }
-    }
-  }
-  shoulderW = std::max(0.8f, shoulderW);
-  if (reuseToneParameters) {
-    shoulderW = toneParameters[1];
-  } else if (sharedToneParameters != nullptr) {
+  const auto toneSharingStarted = DevelopClock::now();
+  if (!reuseToneParameters && sharedToneParameters != nullptr) {
     toneParameters[0] = globalGain;
-    toneParameters[1] = shoulderW;
+    toneParameters[1] = kHighlightCeiling;
     env->SetFloatArrayRegion(sharedToneParameters, 0, kToneParameterCount, toneParameters.data());
     if (env->ExceptionCheck()) return nullptr;
   }
-  const auto shoulderTime = DevelopClock::now() - shoulderStarted;
+  const auto toneSharingTime = DevelopClock::now() - toneSharingStarted;
 
   allocationStarted = DevelopClock::now();
   std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4U, 0);
@@ -665,7 +618,6 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
         matrix,
         globalGain,
         localToneMap.data(),
-        shoulderW,
         yStart,
         yEnd,
         rgba.data(),
@@ -679,7 +631,7 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
   const auto renderTime = DevelopClock::now() - renderStarted;
   if (context.burst) {
     reportDevelopQuality(context, cameraRgb, rgba.data(), width, height, matrix,
-                         globalGain, localToneMap.data(), shoulderW);
+                         globalGain, localToneMap.data());
   }
   DevelopBandTimings renderTimings;
   for (const auto& timings : bandTimings) {
@@ -696,11 +648,12 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
   __android_log_print(
       ANDROID_LOG_DEBUG,
       "DEVELOP",
-      "BRIGHTNESS median=%.6f mean=%.6f gain=%.6f W=%.6f clipped_count=%llu",
+      "BRIGHTNESS median=%.6f mean=%.6f gain=%.6f highlight_knee=%.6f highlight_ceiling=%.6f clipped_count=%llu",
       medianLuminance,
       meanLuminance,
       globalGain,
-      shoulderW,
+      kHighlightKnee,
+      kHighlightCeiling,
       static_cast<unsigned long long>(preparation.clippedCount));
   __android_log_print(
       ANDROID_LOG_DEBUG,
@@ -737,11 +690,11 @@ static jbyteArray developLinearRgb(JNIEnv* env, const float* cameraRgb, int widt
       "develop_passes width=%d height=%d reuse_tone=%d workers=%zu "
       "allocation_excluding_rcd_ms=%.3f raw_preparation_ms=%.3f demosaic_rcd_ms=%.3f "
       "luminance_pass_ms=%.3f global_gain_ms=%.3f local_gain_ms=%.3f local_gain_stats_ms=%.3f "
-      "shoulder_setup_ms=%.3f render_ms=%.3f jni_copy_ms=%.3f",
+      "tone_parameters_write_ms=%.3f render_ms=%.3f jni_copy_ms=%.3f",
       width, height, static_cast<int>(reuseToneParameters), threads.size(),
       milliseconds(allocationTime), milliseconds(preparation.rawPreparationTime), milliseconds(preparation.demosaicTime),
       milliseconds(luminanceTime), milliseconds(globalGainTime), milliseconds(localGainTime),
-      milliseconds(localStatsTime), milliseconds(shoulderTime), milliseconds(renderTime),
+      milliseconds(localStatsTime), milliseconds(toneSharingTime), milliseconds(renderTime),
       milliseconds(jniCopyTime));
   __android_log_print(
       ANDROID_LOG_DEBUG, "RAW_TIMING",
